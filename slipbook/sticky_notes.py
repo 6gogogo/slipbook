@@ -146,6 +146,11 @@ class NoteState:
         return cls(**cleaned)
 
 
+ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
+BOOK_ICON_PATH = ASSETS_DIR / "slipbook.ico"
+TODO_ICON_PATH = ASSETS_DIR / "slipbook_todos.ico"
+
+
 def note_icon(fill: str = "#FFF3BF", completed: bool = False) -> QIcon:
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.transparent)
@@ -160,6 +165,22 @@ def note_icon(fill: str = "#FFF3BF", completed: bool = False) -> QIcon:
             painter.setBrush(QColor("#10B981"))
             painter.drawPolygon(QPolygon([QPoint(20, 4), QPoint(28, 12), QPoint(20, 12)]))
     return QIcon(pixmap)
+
+
+def app_icon() -> QIcon:
+    if BOOK_ICON_PATH.is_file():
+        icon = QIcon(str(BOOK_ICON_PATH))
+        if not icon.isNull():
+            return icon
+    return note_icon()
+
+
+def todo_app_icon() -> QIcon:
+    if TODO_ICON_PATH.is_file():
+        icon = QIcon(str(TODO_ICON_PATH))
+        if not icon.isNull():
+            return icon
+    return app_icon()
 
 
 class FoldedCorner(QWidget):
@@ -1262,6 +1283,7 @@ class StickyNotes(QObject):
     def open_book(self) -> None:
         if self.book is None:
             self.book = NoteBook(self)
+            self.book.setWindowIcon(app_icon())
         self.book.refresh()
         self.book.showNormal()
         self.book.raise_()
@@ -1270,6 +1292,7 @@ class StickyNotes(QObject):
     def open_todo_window(self) -> None:
         if self.todo_window is None:
             self.todo_window = TodoFloatingWindow(self)
+            self.todo_window.setWindowIcon(todo_app_icon())
             if self._todo_win_geom:
                 self.todo_window.setGeometry(QRect(*self._todo_win_geom))
             else:
@@ -1635,9 +1658,16 @@ def main() -> int:
     parser.add_argument("--book", action="store_true")
     parser.add_argument("--todos", action="store_true")
     args = parser.parse_args()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("6gogogo.Slipbook.Desktop")
+        except OSError:
+            pass
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Slipbook · 便签簿")
-    app.setWindowIcon(note_icon())
+    app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
     data_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Attyn" / "StickyNotes"
     try:
