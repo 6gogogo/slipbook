@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slipbook"
+version = "0.2.0"
+description = "桌面浮签 × 实体双页手帐与待办本（支持 Pretext 式文字绕排、折角与多媒体便签）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "PySide6>=6.6",
+]
+
+[project.gui-scripts]
+slipbook = "slipbook.sticky_notes:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
