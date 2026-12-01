@@ -5,17 +5,34 @@ import json
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QSaveFile, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QPoint, QSaveFile, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
-    QColor, QImage, QImageReader, QMovie, QPainter, QPixmap,
-    QTextCharFormat, QTextCursor, QTextDocument, QTextFormat, QTextImageFormat, QTextLength,
+    QColor,
+    QImage,
+    QImageReader,
+    QKeyEvent,
+    QMovie,
+    QPainter,
+    QPixmap,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextFormat,
+    QTextImageFormat,
+    QTextLength,
 )
-from PySide6.QtWidgets import QDialog, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QTextEdit, QVBoxLayout
 
 from .note_media import IMAGE_FILES, VIDEO_FILES, NoteMedia
+from .todos import (
+    OBJECT_CHAR,
+    TODO_DONE,
+    TODO_OPEN,
+    line_todo_box_column,
+    normalize_shorthand_line,
+    toggle_line_prefix,
+)
 
-
-OBJECT_CHAR = "\ufffc"
 SOURCE_PROPERTY = QTextFormat.UserProperty.value + 1
 BODY_MIME = "application/x-attyn-note-body"
 IMAGE_MIMES = ("image/png", "image/jpeg", "image/bmp", "image/webp")
@@ -51,6 +68,26 @@ class InlineFiles:
         if path.is_absolute() and path.suffix.lower() in (*IMAGE_FILES, *VIDEO_FILES):
             return path
         return None
+
+    def prune_unused(self, referenced_sources: set[str]) -> int:
+        if not self.folder.is_dir():
+            return 0
+        kept_names = {
+            src[6:]
+            for src in referenced_sources
+            if isinstance(src, str) and src.startswith("asset:")
+        }
+        removed = 0
+        for item in self.folder.iterdir():
+            if item.is_file() and re.fullmatch(r"[a-f0-9]{64}\.(png|gif)", item.name):
+                if item.name not in kept_names:
+                    try:
+                        item.unlink()
+                        self.previews.pop("asset:" + item.name, None)
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
 
     def preview(self, source: str) -> QImage:
         if source not in self.previews:
@@ -103,8 +140,11 @@ def document_content(document: QTextDocument) -> tuple[str, InlineItems]:
             value = fragment.text()
             fmt = fragment.charFormat()
             if fmt.isImageFormat() and isinstance(source := fmt.property(SOURCE_PROPERTY), str):
-                items.extend({"offset": offset + index, "source": source}
-                             for index, char in enumerate(value) if char == OBJECT_CHAR)
+                items.extend(
+                    {"offset": offset + index, "source": source}
+                    for index, char in enumerate(value)
+                    if char == OBJECT_CHAR
+                )
             offset += len(value)
             fragments += 1
         offset += 1
@@ -120,7 +160,10 @@ class NoteBody(QTextEdit):
         self.files = files
         self.movies: dict[str, QMovie] = {}
         self._content: tuple[str, InlineItems] | None = None
+        self._normalizing = False
+        self._flash_selection: list[QTextEdit.ExtraSelection] = []
         self.setAcceptRichText(False)
+        self.viewport().setMouseTracking(True)
         self.textChanged.connect(self._body_changed)
 
     def content(self) -> tuple[str, InlineItems]:
@@ -137,6 +180,7 @@ class NoteBody(QTextEdit):
         cursor.select(QTextCursor.Document)
         self._insert_content(cursor, text, items)
         document.setUndoRedoEnabled(True)
+        self._refresh_decorations()
 
     def _insert_content(self, cursor: QTextCursor, text: str, items: InlineItems) -> None:
         cursor.beginEditBlock()
@@ -169,15 +213,219 @@ class NoteBody(QTextEdit):
         fmt.setName(url.toString())
         fmt.setMaximumWidth(QTextLength(QTextLength.PercentageLength, 100))
         fmt.setProperty(SOURCE_PROPERTY, source)
-        if self.files.path(source).suffix.lower() in VIDEO_FILES:
+        path = self.files.path(source)
+        if path and path.suffix.lower() in VIDEO_FILES:
             fmt.setAnchor(True)
             fmt.setAnchorHref(url.toString())
         cursor.insertImage(fmt)
 
     def _body_changed(self) -> None:
+        if not self._normalizing:
+            self._maybe_convert_shorthand()
         self._content = None
+        self._refresh_decorations()
         if self.isVisible() or self.movies:
             self._update_movies()
+
+    def _maybe_convert_shorthand(self) -> None:
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return
+        block = cursor.block()
+        line = block.text()
+        if OBJECT_CHAR in line:
+            return
+        converted = normalize_shorthand_line(line)
+        if converted is None:
+            return
+        new_line, delta = converted
+        col = cursor.positionInBlock()
+        self._normalizing = True
+        try:
+            edit = QTextCursor(block)
+            edit.beginEditBlock()
+            edit.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+            edit.insertText(new_line, QTextCharFormat())
+            edit.endEditBlock()
+            restored = QTextCursor(block)
+            restored.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, max(0, min(len(new_line), col + delta)))
+            self.setTextCursor(restored)
+        finally:
+            self._normalizing = False
+
+    def _refresh_decorations(self) -> None:
+        selections: list[QTextEdit.ExtraSelection] = list(self._flash_selection)
+        block = self.document().firstBlock()
+        while block.isValid():
+            text = block.text()
+            info = line_todo_box_column(text)
+            if info is not None:
+                col, is_done = info
+                box_sel = QTextEdit.ExtraSelection()
+                box_cursor = QTextCursor(block)
+                box_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
+                box_cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+                box_fmt = QTextCharFormat()
+                box_fmt.setForeground(QColor("#4f7548" if is_done else "#966927"))
+                box_sel.cursor = box_cursor
+                box_sel.format = box_fmt
+                selections.append(box_sel)
+
+                if is_done and len(text) > col + 1:
+                    rest_sel = QTextEdit.ExtraSelection()
+                    rest_cursor = QTextCursor(block)
+                    rest_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col + 1)
+                    rest_cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                    rest_fmt = QTextCharFormat()
+                    rest_fmt.setForeground(QColor("#827864"))
+                    rest_fmt.setFontStrikeOut(True)
+                    rest_sel.cursor = rest_cursor
+                    rest_sel.format = rest_fmt
+                    selections.append(rest_sel)
+            block = block.next()
+        self.setExtraSelections(selections)
+
+    def flash_line(self, line_index: int) -> None:
+        block = self.document().findBlockByNumber(max(0, line_index))
+        if not block.isValid():
+            return
+        cursor = QTextCursor(block)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        sel = QTextEdit.ExtraSelection()
+        line_cursor = QTextCursor(block)
+        line_cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor(235, 198, 112, 110))
+        sel.cursor = line_cursor
+        sel.format = fmt
+        self._flash_selection = [sel]
+        self._refresh_decorations()
+
+        def clear_flash() -> None:
+            self._flash_selection = []
+            self._refresh_decorations()
+
+        QTimer.singleShot(950, self, clear_flash)
+
+    def toggle_current_line_todo(self) -> None:
+        cursor = self.textCursor()
+        doc = self.document()
+        start_block = doc.findBlock(cursor.selectionStart())
+        end_block = doc.findBlock(cursor.selectionEnd())
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        block = start_block
+        while block.isValid():
+            line = block.text()
+            info = line_todo_box_column(line)
+            block_cursor = QTextCursor(block)
+            if info is not None:
+                col, _ = info
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
+                remove_len = 2 if col + 1 < len(line) and line[col + 1] == " " else 1
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, remove_len)
+                block_cursor.removeSelectedText()
+            else:
+                indent_len = len(line) - len(line.lstrip(" \t"))
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, indent_len)
+                block_cursor.insertText(f"{TODO_OPEN} ", QTextCharFormat())
+            if block == end_block:
+                break
+            block = block.next()
+        edit.endEditBlock()
+        self.setFocus()
+
+    def toggle_todo_at_line(self, line_index: int) -> bool:
+        block = self.document().findBlockByNumber(line_index)
+        if not block.isValid():
+            return False
+        info = line_todo_box_column(block.text())
+        if info is None:
+            return False
+        col, is_done = info
+        edit = QTextCursor(block)
+        edit.beginEditBlock()
+        edit.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
+        edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+        edit.insertText(TODO_OPEN if is_done else TODO_DONE, QTextCharFormat())
+        edit.endEditBlock()
+        return True
+
+    def _todo_hit_at(self, point: QPoint) -> tuple[int, bool] | None:
+        probe = self.cursorForPosition(point)
+        block = probe.block()
+        if not block.isValid():
+            return None
+        info = line_todo_box_column(block.text())
+        if info is None:
+            return None
+        col, is_done = info
+        box_cursor = QTextCursor(block)
+        box_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
+        rect_start = self.cursorRect(box_cursor)
+        after_cursor = QTextCursor(block)
+        after_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col + 1)
+        rect_end = self.cursorRect(after_cursor)
+        left = min(rect_start.left(), rect_end.left()) - 5
+        right = max(rect_start.right(), rect_end.right(), left + self.fontMetrics().horizontalAdvance(TODO_OPEN) + 8) + 4
+        top = min(rect_start.top(), rect_end.top()) - 3
+        bottom = max(rect_start.bottom(), rect_end.bottom()) + 3
+        if left <= point.x() <= right and top <= point.y() <= bottom:
+            return block.position() + col, is_done
+        return None
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
+        if (
+            event.key() in (Qt.Key_Return, Qt.Key_Enter)
+            and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier))
+            and not self.textCursor().hasSelection()
+        ):
+            cursor = self.textCursor()
+            block = cursor.block()
+            line = block.text()
+            info = line_todo_box_column(line)
+            if info is not None:
+                col, _ = info
+                indent = line[:col]
+                rest = line[col + 1 :].strip()
+                if not rest and cursor.positionInBlock() >= col:
+                    edit = QTextCursor(block)
+                    edit.beginEditBlock()
+                    edit.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                    edit.insertText(indent, QTextCharFormat())
+                    edit.endEditBlock()
+                    event.accept()
+                    return
+                if cursor.positionInBlock() > col:
+                    cursor.beginEditBlock()
+                    cursor.insertText(f"\n{indent}{TODO_OPEN} ", QTextCharFormat())
+                    cursor.endEditBlock()
+                    self.setTextCursor(cursor)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if not (event.buttons() & Qt.LeftButton):
+            hit = self._todo_hit_at(event.position().toPoint())
+            self.viewport().setCursor(Qt.PointingHandCursor if hit else Qt.IBeamCursor)
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.LeftButton and not self.isReadOnly():
+            hit = self._todo_hit_at(event.position().toPoint())
+            if hit is not None:
+                doc_pos, is_done = hit
+                edit = QTextCursor(self.document())
+                edit.beginEditBlock()
+                edit.setPosition(doc_pos)
+                edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+                edit.insertText(TODO_OPEN if is_done else TODO_DONE, QTextCharFormat())
+                edit.endEditBlock()
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def _update_movies(self) -> None:
         sources = {item["source"] for item in self.content()[1]}
@@ -222,15 +470,23 @@ class NoteBody(QTextEdit):
 
     @staticmethod
     def _local_media(mime: QMimeData) -> list[str]:
-        return [url.toLocalFile() for url in mime.urls()
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (*IMAGE_FILES, *VIDEO_FILES)]
+        return [
+            url.toLocalFile()
+            for url in mime.urls()
+            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (*IMAGE_FILES, *VIDEO_FILES)
+        ]
 
     def canInsertFromMimeData(self, source: QMimeData | None) -> bool:  # type: ignore[override]
         if source is None:
             return False
-        return (source.hasFormat(BODY_MIME) or source.hasFormat("image/gif") or source.hasImage()
-                or any(source.hasFormat(mime) for mime in IMAGE_MIMES)
-                or bool(self._local_media(source)) or super().canInsertFromMimeData(source))
+        return (
+            source.hasFormat(BODY_MIME)
+            or source.hasFormat("image/gif")
+            or source.hasImage()
+            or any(source.hasFormat(mime) for mime in IMAGE_MIMES)
+            or bool(self._local_media(source))
+            or super().canInsertFromMimeData(source)
+        )
 
     def insertFromMimeData(self, source: QMimeData) -> None:  # type: ignore[override]
         cursor = self.textCursor()

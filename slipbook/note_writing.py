@@ -4,27 +4,53 @@ from dataclasses import dataclass
 from math import ceil
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QInputMethodEvent, QPainter, QTextCharFormat, QTextCursor, QTextDocument, QTextLayout, QTextLine, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QFontMetricsF,
+    QInputMethodEvent,
+    QPainter,
+    QPen,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextLayout,
+    QTextLine,
+    QTextOption,
+)
 from PySide6.QtWidgets import QApplication, QFrame, QPlainTextEdit
 
+from .todos import TODO_DONE, TODO_OPEN, line_todo_box_column, normalize_shorthand_line
 
-TEXT_MARGIN = 9
-NOTE_GAP = 7
+TEXT_MARGIN = 12
+NOTE_GAP = 8
 MIN_LINE_WIDTH = 38
+BOOK_MIN_FLOW_WIDTH = 86
 
 
-def open_spaces(width: int, y: int, height: int, obstacles: tuple[QRect, ...]) -> list[tuple[int, int]]:
-    right = max(TEXT_MARGIN + 1, width - TEXT_MARGIN)
-    blocked = sorted((max(TEXT_MARGIN, rect.left()), min(right, rect.right() + 1)) for rect in obstacles
-                     if rect.top() < y + height and rect.bottom() >= y
-                     and rect.right() >= TEXT_MARGIN and rect.left() < right)
-    left = TEXT_MARGIN
+def open_spaces(
+    width: int,
+    y: int,
+    height: int,
+    obstacles: tuple[QRect, ...],
+    min_width: int = MIN_LINE_WIDTH,
+) -> list[tuple[int, int]]:
+    margin = 9 if min_width == MIN_LINE_WIDTH else TEXT_MARGIN
+    right = max(margin + 1, width - margin)
+    blocked = sorted(
+        (max(margin, rect.left()), min(right, rect.right() + 1))
+        for rect in obstacles
+        if rect.top() < y + height
+        and rect.bottom() >= y
+        and rect.right() >= margin
+        and rect.left() < right
+    )
+    left = margin
     spaces = []
     for start, end in blocked:
-        if start - left >= MIN_LINE_WIDTH:
+        if start - left >= min_width:
             spaces.append((left, start - left))
         left = max(left, end)
-    if right - left >= min(MIN_LINE_WIDTH, right - TEXT_MARGIN):
+    if right - left >= min(min_width, right - margin):
         spaces.append((left, right - left))
     return spaces
 
@@ -57,9 +83,11 @@ class RowPart:
 
 
 class PageWriting(QPlainTextEdit):
-    # 用原生文档处理输入和撤销，用书页的空闲位置绘制同一份正文。
+    """用原生文档处理输入和撤销，用书页的空闲位置绕排绘制同一份正文（支持纸纹与行内待办）."""
+
     height_changed = Signal(int)
     caret_moved = Signal(QRect)
+    selection_dragged = Signal(QPoint)
     focused = Signal()
 
     def __init__(self, text: str, label: str, parent=None) -> None:
@@ -73,7 +101,9 @@ class PageWriting(QPlainTextEdit):
         self.setAcceptDrops(False)
         self.viewport().setAutoFillBackground(False)
         self.viewport().setAttribute(Qt.WA_OpaquePaintEvent, False)
+        self.viewport().setMouseTracking(True)
         self.obstacles: tuple[QRect, ...] = ()
+        self.paper_style: str = "lined"
         self.paragraphs: list[Paragraph] = []
         self.parts: list[RowPart] = []
         self.height_needed = 0
@@ -82,12 +112,23 @@ class PageWriting(QPlainTextEdit):
         self.mouse_selecting = False
         self.vertical_x: float | None = None
         self.line_affinity: tuple[int, int] | None = None
+        self.caret_visible = True
+        self._normalizing = False
+        self._flash_block: int = -1
+
+        self.blink_timer = QTimer(self, interval=530)
+        self.blink_timer.timeout.connect(self._toggle_caret_blink)
         self.reflow_timer = QTimer(self, singleShot=True, interval=0)
         self.reflow_timer.timeout.connect(self._reflow)
-        self.textChanged.connect(self.request_layout)
+        self.textChanged.connect(self._on_text_changed)
         self.selectionChanged.connect(self.viewport().update)
         self.cursorPositionChanged.connect(self._cursor_changed)
         self.request_layout()
+
+    def set_paper_style(self, style: str) -> None:
+        if style != self.paper_style:
+            self.paper_style = style
+            self.viewport().update()
 
     def set_obstacles(self, obstacles: tuple[QRect, ...]) -> None:
         if obstacles != self.obstacles:
@@ -97,12 +138,102 @@ class PageWriting(QPlainTextEdit):
     def show_document(self, document: QTextDocument) -> None:
         self.preedit = ""
         self.vertical_x = None
+        self._flash_block = -1
         with QSignalBlocker(self):
             self.setDocument(document)
         self.request_layout()
 
+    def _on_text_changed(self) -> None:
+        if not self._normalizing:
+            self._maybe_convert_shorthand()
+        self.request_layout()
+
+    def _maybe_convert_shorthand(self) -> None:
+        cursor = self.textCursor()
+        if cursor.hasSelection():
+            return
+        block = cursor.block()
+        line = block.text()
+        converted = normalize_shorthand_line(line)
+        if converted is None:
+            return
+        new_line, delta = converted
+        col = cursor.positionInBlock()
+        self._normalizing = True
+        try:
+            edit = QTextCursor(block)
+            edit.beginEditBlock()
+            edit.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+            edit.insertText(new_line)
+            edit.endEditBlock()
+            restored = QTextCursor(block)
+            restored.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, max(0, min(len(new_line), col + delta)))
+            self.setTextCursor(restored)
+        finally:
+            self._normalizing = False
+
+    def toggle_current_line_todo(self) -> None:
+        cursor = self.textCursor()
+        doc = self.document()
+        start_block = doc.findBlock(cursor.selectionStart())
+        end_block = doc.findBlock(cursor.selectionEnd())
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        block = start_block
+        while block.isValid():
+            line = block.text()
+            info = line_todo_box_column(line)
+            block_cursor = QTextCursor(block)
+            if info is not None:
+                col, _ = info
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
+                remove_len = 2 if col + 1 < len(line) and line[col + 1] == " " else 1
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, remove_len)
+                block_cursor.removeSelectedText()
+            else:
+                indent_len = len(line) - len(line.lstrip(" \t"))
+                block_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, indent_len)
+                block_cursor.insertText(f"{TODO_OPEN} ")
+            if block == end_block:
+                break
+            block = block.next()
+        edit.endEditBlock()
+        self.setFocus()
+
+    def flash_line(self, line_index: int) -> None:
+        block = self.document().findBlockByNumber(max(0, line_index))
+        if not block.isValid():
+            return
+        if self.reflow_timer.isActive():
+            self._reflow()
+        cursor = QTextCursor(block)
+        self.setTextCursor(cursor)
+        self._flash_block = block.blockNumber()
+        self.viewport().update()
+        self.caret_moved.emit(self.cursorRect())
+
+        def clear_flash() -> None:
+            self._flash_block = -1
+            self.viewport().update()
+
+        QTimer.singleShot(1000, self, clear_flash)
+
+    def _toggle_caret_blink(self) -> None:
+        if not self.hasFocus():
+            return
+        self.caret_visible = not self.caret_visible
+        self.viewport().update(self.cursorRect().adjusted(-3, -3, 5, 3))
+
+    def _reset_caret_blink(self) -> None:
+        self.caret_visible = True
+        if self.hasFocus():
+            self.blink_timer.start()
+
     def request_layout(self) -> None:
         self.reflow_timer.start()
+
+    def _line_spacing(self) -> int:
+        return ceil(QFontMetricsF(self.font()).lineSpacing()) + 5
 
     def _reflow(self) -> None:
         self.reflow_timer.stop()
@@ -110,7 +241,7 @@ class PageWriting(QPlainTextEdit):
         self.paragraphs.clear()
         self.parts.clear()
         font = self.font()
-        spacing = ceil(QFontMetricsF(font).lineSpacing()) + 3
+        spacing = self._line_spacing()
         obstacles = tuple(rect.adjusted(-NOTE_GAP, -NOTE_GAP, NOTE_GAP, NOTE_GAP) for rect in self.obstacles)
         width = self.viewport().width()
         y = TEXT_MARGIN
@@ -133,7 +264,7 @@ class PageWriting(QPlainTextEdit):
             layout.beginLayout()
             line = layout.createLine()
             while line.isValid():
-                spaces = open_spaces(width, y, spacing, obstacles)
+                spaces = open_spaces(width, y, spacing, obstacles, min_width=BOOK_MIN_FLOW_WIDTH)
                 if block.textDirection() == Qt.RightToLeft:
                     spaces.reverse()
                 for x, available in spaces:
@@ -146,7 +277,7 @@ class PageWriting(QPlainTextEdit):
                 y += spacing
             layout.endLayout()
             block = block.next()
-        needed = y + TEXT_MARGIN
+        needed = y + TEXT_MARGIN + spacing
         if needed != self.height_needed:
             self.height_needed = needed
             self.height_changed.emit(needed)
@@ -171,25 +302,75 @@ class PageWriting(QPlainTextEdit):
         caret = self._caret()
         if caret:
             line, position = caret
-            return QRect(round(line.cursorToX(position)[0]), round(line.y()), 1, ceil(line.height()))
-        return QRect(TEXT_MARGIN, TEXT_MARGIN, 1, self.fontMetrics().height())
+            return QRect(round(line.cursorToX(position)[0]), round(line.y()), 2, ceil(line.height()))
+        return QRect(TEXT_MARGIN, TEXT_MARGIN, 2, self.fontMetrics().height())
 
     def _cursor_changed(self) -> None:
+        self._reset_caret_blink()
         self.viewport().update()
         if self.hasFocus():
             self.caret_moved.emit(self.cursorRect())
             QApplication.inputMethod().update(Qt.ImCursorRectangle)
+
+    def _paint_paper_background(self, painter: QPainter, visible: QRect) -> None:
+        if self.paper_style == "plain":
+            return
+        width = self.viewport().width()
+        left = TEXT_MARGIN - 2
+        right = max(left + 1, width - TEXT_MARGIN + 2)
+        if self.paper_style == "lined":
+            spacing = self._line_spacing()
+            baseline_offset = ceil(QFontMetricsF(self.font()).ascent()) + 4
+            first_k = max(0, (visible.top() - TEXT_MARGIN - baseline_offset) // spacing)
+            y = TEXT_MARGIN + baseline_offset + first_k * spacing
+            pen = QPen(QColor(217, 203, 174, 130), 1.0)
+            painter.setPen(pen)
+            while y <= visible.bottom() + spacing:
+                painter.drawLine(left, y, right, y)
+                y += spacing
+        elif self.paper_style == "grid":
+            step = 20
+            start_x = max(left, (visible.left() // step) * step + 12)
+            start_y = max(TEXT_MARGIN, (visible.top() // step) * step + 12)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(198, 183, 152, 155))
+            y = start_y
+            while y <= visible.bottom() + step:
+                x = start_x
+                while x <= min(right, visible.right() + step):
+                    painter.drawEllipse(QPointF(x, y), 1.05, 1.05)
+                    x += step
+                y += step
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         cursor = self.textCursor()
         selection = (cursor.selectionStart(), cursor.selectionEnd())
         visible = event.rect()
         with QPainter(self.viewport()) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            self._paint_paper_background(painter, visible)
             painter.setPen(QColor("#342b20"))
-            for para in self.paragraphs:
-                if not para.layout.boundingRect().intersects(visible):
+            for block_idx, para in enumerate(self.paragraphs):
+                bounds = para.layout.boundingRect()
+                if not bounds.intersects(visible):
                     continue
+                if block_idx == self._flash_block:
+                    painter.fillRect(bounds.adjusted(-3, -1, 3, 2), QColor(235, 198, 112, 95))
                 formats = []
+                block_text = para.layout.text()
+                todo_info = line_todo_box_column(block_text)
+                if todo_info is not None:
+                    col, is_done = todo_info
+                    vis_col = para.visual_position(para.start + col)
+                    box_fmt = QTextCharFormat()
+                    box_fmt.setForeground(QColor("#4f7548" if is_done else "#966927"))
+                    formats.append(self._format_range(vis_col, 1, box_fmt))
+                    if is_done and len(block_text) > col + 1:
+                        done_fmt = QTextCharFormat()
+                        done_fmt.setForeground(QColor("#867b66"))
+                        done_fmt.setFontStrikeOut(True)
+                        formats.append(self._format_range(vis_col + 1, len(block_text) - col - 1, done_fmt))
+
                 start = para.visual_position(max(para.start, selection[0]))
                 end = para.visual_position(min(para.end, selection[1]))
                 if end > start:
@@ -202,7 +383,7 @@ class PageWriting(QPlainTextEdit):
                     style.setFontUnderline(True)
                     formats.append(self._format_range(para.preedit_at, para.preedit_length, style))
                 para.layout.draw(painter, QPointF(), formats)
-            if self.hasFocus():
+            if self.hasFocus() and self.caret_visible:
                 caret = self.cursorRect()
                 painter.fillRect(caret, QColor("#342b20"))
             elif self.document().isEmpty() and self.parts:
@@ -210,8 +391,12 @@ class PageWriting(QPlainTextEdit):
                 painter.save()
                 painter.setClipRect(line.rect())
                 painter.setFont(self.font())
-                painter.setPen(QColor("#75664f"))
-                hint = painter.fontMetrics().elidedText("在书页上写日记…", Qt.ElideRight, round(line.width()))
+                painter.setPen(QColor("#8c7c61"))
+                hint = painter.fontMetrics().elidedText(
+                    "点击书页直接写日记（输入 [] 空格可建待办，拖动便签自动绕排）…",
+                    Qt.ElideRight,
+                    round(line.width()),
+                )
                 painter.drawText(line.position() + QPointF(0, line.ascent()), hint)
                 painter.restore()
 
@@ -230,11 +415,13 @@ class PageWriting(QPlainTextEdit):
 
     def focusInEvent(self, event) -> None:  # type: ignore[override]
         super().focusInEvent(event)
+        self._reset_caret_blink()
         self.focused.emit()
         self._cursor_changed()
 
     def focusOutEvent(self, event) -> None:  # type: ignore[override]
         super().focusOutEvent(event)
+        self.blink_timer.stop()
         self.mouse_selecting = False
         self.viewport().update()
 
@@ -260,10 +447,39 @@ class PageWriting(QPlainTextEdit):
     def _part_at(self, point: QPoint) -> RowPart | None:
         if self.reflow_timer.isActive():
             self._reflow()
-        return min(self.parts, key=lambda item: (
-            max(0, item.line.y() - point.y(), point.y() - item.line.y() - item.line.height()),
-            self._horizontal_distance(item.line, point.x()),
-        ), default=None)
+        return min(
+            self.parts,
+            key=lambda item: (
+                max(0, item.line.y() - point.y(), point.y() - item.line.y() - item.line.height()),
+                self._horizontal_distance(item.line, point.x()),
+            ),
+            default=None,
+        )
+
+    def _todo_hit_at(self, point: QPoint) -> tuple[int, bool] | None:
+        if self.reflow_timer.isActive():
+            self._reflow()
+        for part in self.parts:
+            line = part.line
+            if not (line.y() - 2 <= point.y() <= line.y() + line.height() + 2):
+                continue
+            para = part.paragraph
+            block = self.document().findBlock(para.start)
+            if not block.isValid():
+                continue
+            info = line_todo_box_column(block.text())
+            if info is None:
+                continue
+            col, is_done = info
+            vis_col = para.visual_position(para.start + col)
+            if not (line.textStart() <= vis_col < line.textStart() + max(1, line.textLength())):
+                continue
+            x0 = line.cursorToX(vis_col)[0]
+            x1 = line.cursorToX(vis_col + 1)[0]
+            left, right = min(x0, x1) - 4, max(x0, x1) + 6
+            if left <= point.x() <= right:
+                return para.start + col, is_done
+        return None
 
     def _set_visual_cursor(self, cursor: QTextCursor, position: int, line: QTextLine | None, keep: bool) -> None:
         self.line_affinity = (position, line.lineNumber()) if line else None
@@ -277,6 +493,18 @@ class PageWriting(QPlainTextEdit):
         if event.button() not in (Qt.LeftButton, Qt.RightButton):
             super().mousePressEvent(event)
             return
+        if event.button() == Qt.LeftButton and not self.isReadOnly():
+            hit = self._todo_hit_at(event.position().toPoint())
+            if hit is not None:
+                doc_pos, is_done = hit
+                edit = QTextCursor(self.document())
+                edit.beginEditBlock()
+                edit.setPosition(doc_pos)
+                edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+                edit.insertText(TODO_OPEN if is_done else TODO_DONE)
+                edit.endEditBlock()
+                event.accept()
+                return
         self.setFocus()
         part = self._part_at(event.position().toPoint())
         position = part.position_at(event.position().x()) if part else 0
@@ -289,12 +517,17 @@ class PageWriting(QPlainTextEdit):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        pt = event.position().toPoint()
         if self.mouse_selecting and event.buttons() & Qt.LeftButton:
-            part = self._part_at(event.position().toPoint())
+            part = self._part_at(pt)
             if part:
                 self._set_visual_cursor(self.textCursor(), part.position_at(event.position().x()), part.line, True)
+            self.selection_dragged.emit(pt)
             event.accept()
             return
+        if not (event.buttons() & Qt.LeftButton):
+            hit = self._todo_hit_at(pt)
+            self.viewport().setCursor(Qt.PointingHandCursor if hit else Qt.IBeamCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
@@ -306,6 +539,9 @@ class PageWriting(QPlainTextEdit):
 
     def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.LeftButton:
+            if self._todo_hit_at(event.position().toPoint()) is not None:
+                event.accept()
+                return
             self.setFocus()
             cursor = self.textCursor()
             part = self._part_at(event.position().toPoint())
@@ -320,6 +556,35 @@ class PageWriting(QPlainTextEdit):
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         key = event.key()
+        if (
+            key in (Qt.Key_Return, Qt.Key_Enter)
+            and not (event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier))
+            and not self.textCursor().hasSelection()
+        ):
+            cursor = self.textCursor()
+            block = cursor.block()
+            line = block.text()
+            info = line_todo_box_column(line)
+            if info is not None:
+                col, _ = info
+                indent = line[:col]
+                rest = line[col + 1 :].strip()
+                if not rest and cursor.positionInBlock() >= col:
+                    edit = QTextCursor(block)
+                    edit.beginEditBlock()
+                    edit.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                    edit.insertText(indent)
+                    edit.endEditBlock()
+                    event.accept()
+                    return
+                if cursor.positionInBlock() > col:
+                    cursor.beginEditBlock()
+                    cursor.insertText(f"\n{indent}{TODO_OPEN} ")
+                    cursor.endEditBlock()
+                    self.setTextCursor(cursor)
+                    event.accept()
+                    return
+
         visual_keys = (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End, Qt.Key_PageUp, Qt.Key_PageDown)
         if key in visual_keys and not event.modifiers() & (Qt.ControlModifier | Qt.AltModifier):
             if self.reflow_timer.isActive():
@@ -352,9 +617,13 @@ class PageWriting(QPlainTextEdit):
             if key in (Qt.Key_PageUp, Qt.Key_PageDown):
                 shift = step * max(line.height(), self.visibleRegion().boundingRect().height() - line.height())
             target_y = line.y() + shift
-            part = min(options, key=lambda item: (
-                abs(item.line.y() - target_y), self._horizontal_distance(item.line, self.vertical_x),
-            ))
+            part = min(
+                options,
+                key=lambda item: (
+                    abs(item.line.y() - target_y),
+                    self._horizontal_distance(item.line, self.vertical_x),
+                ),
+            )
             position = part.position_at(self.vertical_x)
             line = part.line
         self._set_visual_cursor(cursor, position, line, keep)
