@@ -104,6 +104,16 @@ class PageWriting(QPlainTextEdit):
         self.viewport().setMouseTracking(True)
         self.obstacles: tuple[QRect, ...] = ()
         self.paper_style: str = "lined"
+        self._ink_color = QColor("#1E293B")
+        self._muted_ink = QColor("#64748B")
+        self._subtle_ink = QColor("#94A3B8")
+        self._rule_color = QColor(203, 213, 225, 135)
+        self._grid_color = QColor(148, 163, 184, 135)
+        self._todo_open_color = QColor("#2563EB")
+        self._todo_done_color = QColor("#10B981")
+        self._accent_color = QColor("#2563EB")
+        self._snap_x: list[int] = []
+        self._snap_y: list[int] = []
         self.paragraphs: list[Paragraph] = []
         self.parts: list[RowPart] = []
         self.height_needed = 0
@@ -129,6 +139,23 @@ class PageWriting(QPlainTextEdit):
         if style != self.paper_style:
             self.paper_style = style
             self.viewport().update()
+
+    def set_snap_guides(self, xs: list[int], ys: list[int]) -> None:
+        if xs != self._snap_x or ys != self._snap_y:
+            self._snap_x = xs
+            self._snap_y = ys
+            self.viewport().update()
+
+    def apply_theme(self, theme) -> None:
+        self._ink_color = QColor(theme.ink)
+        self._muted_ink = QColor(theme.muted_ink)
+        self._subtle_ink = QColor(theme.subtle_ink)
+        self._rule_color = QColor(*theme.rule_rgba)
+        self._grid_color = QColor(*theme.grid_rgba)
+        self._todo_open_color = QColor(theme.todo_open_fg)
+        self._todo_done_color = QColor(theme.todo_done_fg)
+        self._accent_color = QColor(theme.accent)
+        self.viewport().update()
 
     def set_obstacles(self, obstacles: tuple[QRect, ...]) -> None:
         if obstacles != self.obstacles:
@@ -323,7 +350,7 @@ class PageWriting(QPlainTextEdit):
             baseline_offset = ceil(QFontMetricsF(self.font()).ascent()) + 4
             first_k = max(0, (visible.top() - TEXT_MARGIN - baseline_offset) // spacing)
             y = TEXT_MARGIN + baseline_offset + first_k * spacing
-            pen = QPen(QColor(217, 203, 174, 130), 1.0)
+            pen = QPen(self._rule_color, 1.0)
             painter.setPen(pen)
             while y <= visible.bottom() + spacing:
                 painter.drawLine(left, y, right, y)
@@ -333,7 +360,7 @@ class PageWriting(QPlainTextEdit):
             start_x = max(left, (visible.left() // step) * step + 12)
             start_y = max(TEXT_MARGIN, (visible.top() // step) * step + 12)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(198, 183, 152, 155))
+            painter.setBrush(self._grid_color)
             y = start_y
             while y <= visible.bottom() + step:
                 x = start_x
@@ -342,6 +369,15 @@ class PageWriting(QPlainTextEdit):
                     x += step
                 y += step
 
+        if self._snap_x or self._snap_y:
+            guide_c = QColor(self._accent_color)
+            guide_c.setAlpha(155)
+            painter.setPen(QPen(guide_c, 1.0, Qt.DashLine))
+            for gx in self._snap_x:
+                painter.drawLine(gx, visible.top(), gx, visible.bottom())
+            for gy in self._snap_y:
+                painter.drawLine(visible.left(), gy, visible.right(), gy)
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         cursor = self.textCursor()
         selection = (cursor.selectionStart(), cursor.selectionEnd())
@@ -349,13 +385,15 @@ class PageWriting(QPlainTextEdit):
         with QPainter(self.viewport()) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             self._paint_paper_background(painter, visible)
-            painter.setPen(QColor("#342b20"))
+            painter.setPen(self._ink_color)
             for block_idx, para in enumerate(self.paragraphs):
                 bounds = para.layout.boundingRect()
                 if not bounds.intersects(visible):
                     continue
                 if block_idx == self._flash_block:
-                    painter.fillRect(bounds.adjusted(-3, -1, 3, 2), QColor(235, 198, 112, 95))
+                    flash_c = QColor(self._accent_color)
+                    flash_c.setAlpha(48)
+                    painter.fillRect(bounds.adjusted(-3, -1, 3, 2), flash_c)
                 formats = []
                 block_text = para.layout.text()
                 todo_info = line_todo_box_column(block_text)
@@ -363,11 +401,11 @@ class PageWriting(QPlainTextEdit):
                     col, is_done = todo_info
                     vis_col = para.visual_position(para.start + col)
                     box_fmt = QTextCharFormat()
-                    box_fmt.setForeground(QColor("#4f7548" if is_done else "#966927"))
+                    box_fmt.setForeground(self._todo_done_color if is_done else self._todo_open_color)
                     formats.append(self._format_range(vis_col, 1, box_fmt))
                     if is_done and len(block_text) > col + 1:
                         done_fmt = QTextCharFormat()
-                        done_fmt.setForeground(QColor("#867b66"))
+                        done_fmt.setForeground(self._muted_ink)
                         done_fmt.setFontStrikeOut(True)
                         formats.append(self._format_range(vis_col + 1, len(block_text) - col - 1, done_fmt))
 
@@ -375,8 +413,8 @@ class PageWriting(QPlainTextEdit):
                 end = para.visual_position(min(para.end, selection[1]))
                 if end > start:
                     color = QTextCharFormat()
-                    color.setBackground(QColor("#795f3e"))
-                    color.setForeground(QColor("#ffffff"))
+                    color.setBackground(self._accent_color)
+                    color.setForeground(QColor("#FFFFFF"))
                     formats.append(self._format_range(start, end - start, color))
                 if para.preedit_length:
                     style = QTextCharFormat()
@@ -385,15 +423,15 @@ class PageWriting(QPlainTextEdit):
                 para.layout.draw(painter, QPointF(), formats)
             if self.hasFocus() and self.caret_visible:
                 caret = self.cursorRect()
-                painter.fillRect(caret, QColor("#342b20"))
+                painter.fillRect(caret, self._accent_color)
             elif self.document().isEmpty() and self.parts:
                 line = self.parts[0].line
                 painter.save()
                 painter.setClipRect(line.rect())
                 painter.setFont(self.font())
-                painter.setPen(QColor("#8c7c61"))
+                painter.setPen(self._subtle_ink)
                 hint = painter.fontMetrics().elidedText(
-                    "点击书页直接写日记（输入 [] 空格可建待办，拖动便签自动绕排）…",
+                    "点击书页直接写日记（输入 [] 空格建待办，拖入图片可贴成拍立得）…",
                     Qt.ElideRight,
                     round(line.width()),
                 )

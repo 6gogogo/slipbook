@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from itertools import count
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygon, QTextDocument
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygon, QTextDocument
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -20,21 +22,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .note_body import NoteBody
+from .note_body import IMAGE_MIMES, NoteBody
+from .note_disposal import InlineBurnBanner
 from .note_mark import MarkCorner
-from .note_media import NoteMedia
+from .note_media import IMAGE_FILES, VIDEO_FILES, NoteMedia
 from .note_writing import PageWriting
-from .todos import todo_stats
+from .todos import OBJECT_CHAR, todo_stats
 
 if TYPE_CHECKING:
     from .note_book import NoteBook
     from .sticky_notes import StickyNoteWindow
 
 
-CARD_SIZE = QSize(188, 152)
+CARD_SIZE = QSize(192, 154)
 MIN_CARD_SIZE = QSize(160, 124)
 MAX_CARD_SIZE = QSize(560, 520)
 MARGIN = 12
+SNAP_THRESHOLD = 7
 
 
 def card_size(note: StickyNoteWindow) -> QSize:
@@ -56,16 +60,23 @@ class PaperNote(QFrame):
         self._hovered = False
         self._flashing = False
         self._style_key: tuple[object, ...] | None = None
+        self._pending_flip_step = 0
+
+        self._edge_flip_timer = QTimer(self, singleShot=True, interval=420)
+        self._edge_flip_timer.timeout.connect(self._perform_edge_flip)
 
         self.resize_grip = QToolButton(self)
         self.mark_corner = MarkCorner(note, self)
+        self.burn_banner = InlineBurnBanner(self)
+        self.burn_banner.confirmed.connect(lambda: self.sheet.book.notes.burn_note_now(self.note, self))
+
         self.setObjectName("PaperNote")
         self.setAttribute(Qt.WA_Hover, True)
         self.setMinimumSize(MIN_CARD_SIZE)
         self.setMaximumSize(MAX_CARD_SIZE)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(9, 5, 9, 7)
+        layout.setContentsMargins(10, 6, 10, 8)
         layout.setSpacing(3)
 
         header = QHBoxLayout()
@@ -76,7 +87,7 @@ class PaperNote(QFrame):
         self.handle.setObjectName("PaperHandle")
         self.handle.setText("⠿")
         self.handle.setAccessibleName("拖动便签把手")
-        self.handle.setToolTip("按住拖动位置（拖出书外可贴到桌面，双击把手也可打开到桌面）")
+        self.handle.setToolTip("按住拖动（靠近书边停顿自动翻页，拖出书外贴桌面）")
         self.handle.setFixedSize(18, 22)
         self.handle.setCursor(Qt.OpenHandCursor)
         self.handle.installEventFilter(self)
@@ -92,11 +103,19 @@ class PaperNote(QFrame):
         note.title_changed.connect(self._sync_title)
         header.addWidget(self.title, 1)
 
-        self.desktop_badge = QPushButton("桌面")
+        self.recall_badge = QPushButton("收回书页")
+        self.recall_badge.setObjectName("RecallBadge")
+        self.recall_badge.setCursor(Qt.PointingHandCursor)
+        self.recall_badge.setToolTip("这张便签当前已撕出贴在桌面 · 点击收回书页")
+        self.recall_badge.setFixedHeight(19)
+        self.recall_badge.clicked.connect(lambda: self.sheet.book.stow_from_desktop(self.note))
+        header.addWidget(self.recall_badge)
+
+        self.desktop_badge = QPushButton("定位桌面")
         self.desktop_badge.setObjectName("DesktopBadge")
         self.desktop_badge.setCursor(Qt.PointingHandCursor)
-        self.desktop_badge.setToolTip("这张便签正贴在桌面上 · 点击唤起桌面窗口")
-        self.desktop_badge.setFixedHeight(18)
+        self.desktop_badge.setToolTip("点击将桌面上的浮签唤到最前")
+        self.desktop_badge.setFixedHeight(19)
         self.desktop_badge.clicked.connect(lambda: self.note.notes.reveal(self.note))
         header.addWidget(self.desktop_badge)
 
@@ -109,7 +128,7 @@ class PaperNote(QFrame):
         self.todo_button.setObjectName("PaperChromeBtn")
         self.todo_button.setText("☑")
         self.todo_button.setFixedSize(20, 22)
-        self.todo_button.setToolTip("将当前行设为待办 / 取消待办")
+        self.todo_button.setToolTip("设为待办 / 取消待办")
         self.todo_button.setAccessibleName("待办项切换")
         self.todo_button.clicked.connect(self._toggle_todo_line)
         header.addWidget(self.todo_button)
@@ -129,7 +148,7 @@ class PaperNote(QFrame):
         self.editor.setAccessibleName("便签正文")
         self.editor.setPlaceholderText("写点什么…")
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.editor.setMinimumHeight(26)
+        self.editor.setMinimumHeight(24)
         self.editor.set_content(*note.editor.content())
         self.editor.paste_error.connect(sheet.book.save_error.setText)
         self.editor.textChanged.connect(self._write_body)
@@ -140,9 +159,18 @@ class PaperNote(QFrame):
         layout.addWidget(self.editor, 1)
 
         self.media = NoteMedia()
-        layout.addWidget(self.media, 2)
-        self.media.set_source(note.media_path)
-        note.media_changed.connect(self.media.set_source)
+        layout.addWidget(self.media, 3)
+        self.note.media_changed.connect(lambda _: self._sync_polaroid_and_media())
+
+        self.polaroid_caption = QLineEdit(note.custom_title)
+        self.polaroid_caption.setObjectName("PolaroidCaption")
+        self.polaroid_caption.setAlignment(Qt.AlignCenter)
+        self.polaroid_caption.setMaxLength(60)
+        self.polaroid_caption.setPlaceholderText("添加照片注脚…")
+        self.polaroid_caption.textEdited.connect(note.set_title)
+        note.title_changed.connect(self._sync_polaroid_caption)
+        self.polaroid_caption.hide()
+        layout.addWidget(self.polaroid_caption)
 
         self.resize_grip.setObjectName("PaperResize")
         self.resize_grip.setText("◢")
@@ -154,12 +182,64 @@ class PaperNote(QFrame):
 
         self.resize(card_size(note))
         self.note.color_changed.connect(self.refresh)
-        self.note.marked_changed.connect(lambda _: self._update_margins())
-        self._update_margins()
+        self.note.marked_changed.connect(lambda _: self._on_marked_changed())
+        self.note.polaroid_changed.connect(lambda _: self.refresh())
+        self._sync_polaroid_and_media()
+        self._on_marked_changed()
 
-    def _update_margins(self) -> None:
-        bottom = 18 if self.note.marked else 8
-        self.layout().setContentsMargins(9, 5, 9, bottom)
+    def _on_marked_changed(self) -> None:
+        bottom = 18 if self.note.marked else (10 if self.note.polaroid_mode else 8)
+        self.layout().setContentsMargins(10, 6, 10, bottom)
+        self._sync_shadow()
+
+    def _sync_shadow(self) -> None:
+        on_desktop = self._is_torn_to_desktop()
+        if self.note.marked or on_desktop:
+            self.setGraphicsEffect(None)
+        elif self.graphicsEffect() is None:
+            shadow = QGraphicsDropShadowEffect(self)
+            shadow.setBlurRadius(16)
+            shadow.setOffset(0, 3)
+            shadow.setColor(QColor(15, 23, 42, 28))
+            self.setGraphicsEffect(shadow)
+
+    def _is_torn_to_desktop(self) -> bool:
+        return self.note.isVisible() and not self.note.trashed and not self.note.archived
+
+    def _effective_media_path(self) -> str:
+        if self.note.media_path:
+            return self.note.media_path
+        _, inline_items = self.note.editor.content()
+        for item in inline_items:
+            src = item.get("source")
+            if isinstance(src, str):
+                resolved = self.note.notes.inline_files.path(src)
+                if resolved and resolved.is_file():
+                    return str(resolved)
+        return ""
+
+    def _sync_polaroid_and_media(self) -> None:
+        polaroid = self.note.polaroid_mode
+        eff_media = self._effective_media_path()
+        if polaroid:
+            self.title.hide()
+            self.todo_button.hide()
+            self.editor.hide()
+            self.media.set_source(eff_media)
+            self.media.show()
+            if not eff_media:
+                self.media.picture.setText("📷 拖入或粘贴图片")
+            self.polaroid_caption.show()
+        else:
+            self.title.show()
+            self.todo_button.setVisible(not self.note.trashed)
+            self.polaroid_caption.hide()
+            self.editor.show()
+            self.media.set_source(self.note.media_path)
+
+    def _sync_polaroid_caption(self, title: str) -> None:
+        if self.polaroid_caption.text().strip() != title:
+            self.polaroid_caption.setText(title)
 
     def _toggle_todo_line(self) -> None:
         if not self.editor.isReadOnly():
@@ -190,10 +270,11 @@ class PaperNote(QFrame):
         super().leaveEvent(event)
 
     def _update_badges(self) -> None:
-        on_desktop = self.note.isVisible() and not self.note.trashed and not self.note.archived
-        self.desktop_badge.setVisible(on_desktop)
+        on_desktop = self._is_torn_to_desktop()
+        self.recall_badge.setVisible(on_desktop)
+        self.desktop_badge.setVisible(on_desktop and self._hovered)
         done_count, total_count = todo_stats(self.editor.toPlainText())
-        if total_count > 0:
+        if total_count > 0 and not self.note.polaroid_mode:
             all_done = done_count == total_count
             self.todo_badge.setText(f"✓ {done_count}/{total_count}" if all_done else f"{done_count}/{total_count}")
             self.todo_badge.setProperty("allDone", all_done)
@@ -205,9 +286,13 @@ class PaperNote(QFrame):
 
     def _apply_style(self) -> None:
         chrome = self._chrome_active()
+        on_desktop = self._is_torn_to_desktop()
+        polaroid = self.note.polaroid_mode
         key = (
             self.note.paper_colors,
             chrome,
+            on_desktop,
+            polaroid,
             self.note.completed,
             self.note.wrap_text,
             self._flashing,
@@ -216,61 +301,80 @@ class PaperNote(QFrame):
         if key == self._style_key:
             return
         self._style_key = key
-        paper, header, border = self.note.paper_colors
-        border_style = "solid" if self.note.wrap_text else "dashed"
-        frame_border = "#c58f2b" if self._flashing else border
-        frame_width = "2px" if self._flashing else "1px"
-        chrome_fg = "#594d38" if chrome else "rgba(89, 77, 56, 0)"
-        grip_fg = "#836d46" if chrome else "rgba(131, 109, 70, 0)"
-        divider = border if chrome else "rgba(0, 0, 0, 18)"
-        placeholder_fg = "#7c6e55" if (chrome or self.note.custom_title) else "rgba(124, 110, 85, 0)"
-        title_fg = "#6e6553" if self.note.completed else "#382f1f"
-        body_fg = "#5b5344" if self.note.completed else "#27231b"
+
+        paper, header, border = ("#FFFFFF", "#F1F5F9", "#CBD5E1") if polaroid else self.note.paper_colors
+        if on_desktop:
+            c = QColor(paper)
+            card_bg = f"rgba({c.red()}, {c.green()}, {c.blue()}, 125)"
+            border_style = "dashed"
+            frame_border = "#94A3B8"
+        else:
+            card_bg = paper
+            border_style = "solid" if self.note.wrap_text else "dashed"
+            frame_border = "#2563EB" if self._flashing else border
+
+        frame_width = "2px" if (self._flashing or on_desktop) else "1px"
+        chrome_fg = "#475569" if chrome else "rgba(71, 85, 105, 0)"
+        grip_fg = "#64748B" if chrome else "rgba(100, 116, 139, 0)"
+        divider = border if (chrome and not polaroid) else "rgba(15, 23, 42, 14)"
+        placeholder_fg = "#64748B" if (chrome or self.note.custom_title) else "rgba(100, 116, 139, 0)"
+        title_fg = "#64748B" if (self.note.completed or on_desktop) else "#1E293B"
+        body_fg = "#64748B" if (self.note.completed or on_desktop) else "#1E232B"
 
         self.setStyleSheet(f"""
             QFrame#PaperNote {{
-                background: {paper};
+                background: {card_bg};
                 border: {frame_width} {border_style} {frame_border};
-                border-bottom: 2px solid {frame_border};
-                border-radius: 6px;
+                border-radius: 8px;
             }}
             QToolButton#PaperHandle, QToolButton#PaperChromeBtn {{
-                border: 0; background: transparent; color: {chrome_fg}; border-radius: 3px;
+                border: 0; background: transparent; color: {chrome_fg}; border-radius: 4px;
             }}
             QToolButton#PaperHandle:hover, QToolButton#PaperChromeBtn:hover,
             QToolButton#PaperHandle:focus, QToolButton#PaperChromeBtn:focus {{
-                background: {header}; color: #3a3020;
+                background: {header}; color: #0F172A;
             }}
             QToolButton#PaperHandle {{ font: 14px 'Segoe UI Symbol'; }}
             QToolButton#PaperChromeBtn {{ font: 12px 'Segoe UI Symbol'; }}
             QToolButton#PaperResize {{
                 border: 0; background: transparent; font: 10px 'Segoe UI Symbol'; color: {grip_fg};
             }}
-            QPushButton#DesktopBadge {{
-                background: rgba(66, 92, 74, 28); color: #2f4b38;
-                border: 1px solid rgba(66, 92, 74, 68); border-radius: 7px;
-                padding: 0px 5px; font: 600 10px 'Microsoft YaHei UI';
+            QPushButton#RecallBadge {{
+                background: #1E293B; color: #FFFFFF;
+                border: 0; border-radius: 8px;
+                padding: 1px 7px; font: 600 10px 'Microsoft YaHei UI';
             }}
-            QPushButton#DesktopBadge:hover {{ background: rgba(66, 92, 74, 52); }}
+            QPushButton#RecallBadge:hover {{ background: #334155; }}
+            QPushButton#DesktopBadge {{
+                background: rgba(37, 99, 235, 20); color: #1D4ED8;
+                border: 1px solid rgba(37, 99, 235, 65); border-radius: 8px;
+                padding: 0px 6px; font: 600 10px 'Microsoft YaHei UI';
+            }}
+            QPushButton#DesktopBadge:hover {{ background: rgba(37, 99, 235, 42); }}
             QLabel#TodoBadge {{
-                background: rgba(138, 105, 46, 24); color: #6e501f;
-                border-radius: 6px; padding: 1px 5px; font: 600 10px 'Microsoft YaHei UI';
+                background: rgba(15, 23, 42, 16); color: #334155;
+                border-radius: 6px; padding: 1px 6px; font: 600 10px 'Microsoft YaHei UI';
             }}
             QLabel#TodoBadge[allDone="true"] {{
-                background: rgba(68, 115, 66, 30); color: #355e34;
+                background: rgba(16, 185, 129, 26); color: #047857;
             }}
             QLineEdit#PaperTitle {{
                 background: transparent; border: 0; padding: 1px 2px;
                 font: 600 12.5px 'Microsoft YaHei UI'; color: {title_fg};
                 placeholder-text-color: {placeholder_fg};
             }}
-            QLineEdit#PaperTitle:focus {{ background: {header}; border-radius: 3px; }}
+            QLineEdit#PaperTitle:focus {{ background: {header}; border-radius: 4px; }}
+            QLineEdit#PolaroidCaption {{
+                background: transparent; border: 0; padding: 3px 4px 1px 4px;
+                font: 600 12px 'Microsoft YaHei UI'; color: #334155;
+                placeholder-text-color: {'#94A3B8' if chrome else 'rgba(148, 163, 184, 0)'};
+            }}
             QTextEdit#PaperBody {{
                 background: transparent; border: 0;
                 border-top: 1px solid {divider};
                 color: {body_fg}; font: 13px 'Microsoft YaHei UI';
-                placeholder-text-color: #7c6f57;
-                selection-background-color: #74603b; selection-color: white;
+                placeholder-text-color: #94A3B8;
+                selection-background-color: #2563EB; selection-color: white;
             }}
         """)
 
@@ -279,10 +383,10 @@ class PaperNote(QFrame):
         self.title.setReadOnly(self.note.trashed)
         self.editor.setReadOnly(self.note.trashed)
         self.handle.setVisible(not self.note.trashed)
-        self.todo_button.setVisible(not self.note.trashed)
         self.resize_grip.setVisible(not self.note.trashed)
         self.mark_corner.setEnabled(not self.note.trashed)
-        self._update_margins()
+        self._sync_polaroid_and_media()
+        self._on_marked_changed()
         self._update_badges()
         self._apply_style()
         self.update()
@@ -291,6 +395,9 @@ class PaperNote(QFrame):
         super().resizeEvent(event)
         self.resize_grip.move(self.width() - self.resize_grip.width() - 2, self.height() - self.resize_grip.height() - 2)
         self.resize_grip.raise_()
+        if self.burn_banner.isVisible():
+            self.burn_banner.setGeometry(1, self.height() - self.burn_banner.height() - 1, self.width() - 2, self.burn_banner.height())
+            self.burn_banner.raise_()
         self.sheet.queue_flow()
 
     def moveEvent(self, event) -> None:  # type: ignore[override]
@@ -304,24 +411,25 @@ class PaperNote(QFrame):
             corner = self.rect().topRight() + QPoint(-1, 1)
             with QPainter(self) as painter:
                 painter.setRenderHint(QPainter.Antialiasing)
-                painter.setPen(QPen(QColor(border).darker(112), 1))
-                painter.setBrush(QColor(header).darker(104))
+                painter.setPen(QPen(QColor(border).darker(110), 1))
+                painter.setBrush(QColor(header))
                 painter.drawPolygon(QPolygon([corner, corner + QPoint(-16, 0), corner + QPoint(0, 16)]))
-                stamp_rect = QRect(self.width() - 52, self.height() - 22, 44, 16)
-                painter.setPen(QPen(QColor(72, 108, 69, 155), 1))
-                painter.setBrush(QColor(235, 245, 232, 185))
-                painter.drawRoundedRect(stamp_rect, 3, 3)
+                stamp_rect = QRect(self.width() - 54, self.height() - 23, 46, 17)
+                painter.setPen(QPen(QColor(16, 185, 129, 165), 1))
+                painter.setBrush(QColor(236, 253, 245, 215))
+                painter.drawRoundedRect(stamp_rect, 4, 4)
                 font = QFont("Microsoft YaHei UI", 8)
                 font.setBold(True)
                 painter.setFont(font)
-                painter.setPen(QColor(55, 92, 52, 200))
+                painter.setPen(QColor("#047857"))
                 painter.drawText(stamp_rect, Qt.AlignCenter, "✓ 完成")
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.LeftButton:
             self.sheet.book.notes.bump_z_order(self.note)
             self.raise_()
-            self.editor.setFocus()
+            if not self.note.polaroid_mode:
+                self.editor.setFocus()
         super().mousePressEvent(event)
 
     def _sync_title(self, title: str, *, trim: bool = False) -> None:
@@ -333,15 +441,20 @@ class PaperNote(QFrame):
     def _write_body(self) -> None:
         self.note.editor.set_content(*self.editor.content())
         self._update_badges()
+        if self.note.polaroid_mode:
+            self._sync_polaroid_and_media()
 
     def _sync_body(self) -> None:
         self.editor.set_content(*self.note.editor.content())
         self._update_badges()
+        if self.note.polaroid_mode:
+            self._sync_polaroid_and_media()
 
     def is_interacting(self) -> bool:
         return (
             self.editor.hasFocus()
             or self.title.hasFocus()
+            or self.polaroid_caption.hasFocus()
             or self.grab_point is not None
             or self.resize_origin is not None
         )
@@ -356,25 +469,34 @@ class PaperNote(QFrame):
             other = book.other_sheet(self.sheet)
             if note.isVisible():
                 menu.addAction("定位到桌面窗口", lambda: book.notes.reveal(note))
-                menu.addAction("从桌面收起（仅留在书页）", lambda: book.stow_from_desktop(note))
+                menu.addAction("收回书页（关闭桌面浮签）", lambda: book.stow_from_desktop(note))
             else:
                 menu.addAction("恢复到桌面" if note.archived else "撕出贴到桌面", lambda: book.take_out(note))
             menu.addAction("移到" + other.label, lambda: book.place_card(note, other))
             if len(book.notes.spreads) > 1:
                 book.populate_spread_menu(menu.addMenu("移到其他页"), note)
             menu.addSeparator()
-            menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
+            polaroid_act = menu.addAction("📷 拍立得照片贴纸模式")
+            polaroid_act.setCheckable(True)
+            polaroid_act.setChecked(note.polaroid_mode)
+            polaroid_act.triggered.connect(note.set_polaroid_mode)
+
+            if not note.polaroid_mode:
+                menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
+
             wrap_action = menu.addAction("正文绕开此便签")
             wrap_action.setCheckable(True)
             wrap_action.setChecked(note.wrap_text)
-            wrap_action.triggered.connect(lambda checked: self._set_wrap_text(checked))
+            wrap_action.triggered.connect(self._set_wrap_text)
+
             note.populate_color_menu(menu.addMenu("纸张颜色"))
-            note.populate_media_menu(menu.addMenu("附件"), self)
+            note.populate_media_menu(menu.addMenu("附件 / 照片"), self)
+            note.populate_reminder_menu(menu.addMenu("⏰ 便签提醒"))
             menu.addSeparator()
             menu.addAction("取消完成" if note.completed else "标为完成", lambda: book.toggle_completed(note))
             menu.addAction("取消归档" if note.archived else "收纳归档", lambda: book.toggle_archived(note))
             menu.addAction("移到纸篓", lambda: book.notes.move_to_trash(note, self))
-        menu.addAction("永久删除（烧毁）…", lambda: book.notes.delete_note(note, self))
+        menu.addAction("🔥 按住点火烧毁…", self.burn_banner.arm)
         menu.exec(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
 
     def _set_wrap_text(self, enabled: bool) -> None:
@@ -435,22 +557,61 @@ class PaperNote(QFrame):
                 return True
         return super().eventFilter(watched, event)
 
+    def _check_edge_auto_flip(self, global_pt: QPoint) -> None:
+        book = self.sheet.book
+        frame_rect = QRect(
+            book.spread_frame.mapToGlobal(QPoint()),
+            book.spread_frame.size(),
+        )
+        step = 0
+        if frame_rect.top() <= global_pt.y() <= frame_rect.bottom():
+            if frame_rect.left() - 10 <= global_pt.x() <= frame_rect.left() + 26 and book.notes.active_spread > 0:
+                step = -1
+            elif (
+                frame_rect.right() - 26 <= global_pt.x() <= frame_rect.right() + 10
+                and book.notes.active_spread + 1 < len(book.notes.spreads)
+            ):
+                step = 1
+        if step == 0:
+            self._pending_flip_step = 0
+            self._edge_flip_timer.stop()
+        elif step != self._pending_flip_step or not self._edge_flip_timer.isActive():
+            self._pending_flip_step = step
+            self._edge_flip_timer.start()
+
+    def _perform_edge_flip(self) -> None:
+        if not self.dragging or self._pending_flip_step == 0:
+            return
+        book = self.sheet.book
+        step = self._pending_flip_step
+        self._pending_flip_step = 0
+        if self.ghost is None:
+            self.ghost = QLabel(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowTransparentForInput)
+            self.ghost.setAttribute(Qt.WA_ShowWithoutActivating)
+            self.ghost.setPixmap(self.grab())
+            self.ghost.resize(self.size())
+            self.ghost.show()
+        book.flip_spread_during_drag(step, self.note)
+
     def _move_drag(self, point: QPoint) -> None:
         if not self.dragging:
             if (point - self.grab_point).manhattanLength() < QApplication.startDragDistance():
                 return
             self.dragging = True
             self.handle.setCursor(Qt.ClosedHandCursor)
+        self._check_edge_auto_flip(point)
         book = self.sheet.book
         target = book.sheet_at(point)
         book.highlight_sheet(target)
-        if target is self.sheet:
+        if target is self.sheet and self.isVisible():
             if self.ghost:
                 self.ghost.hide()
-            pos = target.position_at(point, self.anchor, self.note, allow_expand=True)
-            self.move(pos)
-            target.expand_for_rect(QRect(pos, self.size()))
+            raw_pos = target.position_at(point, self.anchor, self.note, allow_expand=True)
+            snapped = target.snap_card_position(self, raw_pos)
+            self.move(snapped)
+            target.expand_for_rect(QRect(snapped, self.size()))
         else:
+            self.sheet.clear_snap_guides()
             if self.ghost is None:
                 self.ghost = QLabel(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.WindowTransparentForInput)
                 self.ghost.setAttribute(Qt.WA_ShowWithoutActivating)
@@ -461,17 +622,26 @@ class PaperNote(QFrame):
 
     def _finish_drag(self, point: QPoint) -> None:
         dragging = self.dragging
+        anchor = QPoint(self.anchor)
+        self._edge_flip_timer.stop()
+        self._pending_flip_step = 0
+        self.sheet.clear_snap_guides()
         self.cancel_drag()
         if not dragging:
             return
         book = self.sheet.book
         target = book.sheet_at(point)
         if target:
-            book.place_card(self.note, target, target.position_at(point, self.anchor, self.note, allow_expand=True))
+            raw_pos = target.position_at(point, anchor, self.note, allow_expand=True)
+            snapped = target.snap_card_position(self, raw_pos, record_guides=False)
+            book.place_card(self.note, target, snapped)
         elif not book.frameGeometry().contains(point):
             book.take_out(self.note, point)
 
     def cancel_drag(self) -> None:
+        self._edge_flip_timer.stop()
+        self._pending_flip_step = 0
+        self.sheet.clear_snap_guides()
         self.grab_point = None
         if self.resize_origin is not None:
             self.resize(self.resize_origin[1])
@@ -502,13 +672,16 @@ class NoteSheet(QScrollArea):
         self.label = label
         self.setObjectName("PaperScroll")
         self.setAccessibleName(label + "便签")
+        self.setAcceptDrops(True)
         self.viewport().setObjectName("PaperViewport")
+        self.viewport().setAcceptDrops(True)
         self.canvas = QWidget()
         self.canvas.setObjectName("NoteSheet")
         self.note_extent = QSize(0, 0)
         self.cards: dict[StickyNoteWindow, PaperNote] = {}
         self.writing = PageWriting(book.notes.page_text[side], label, self.canvas)
         self.writing.set_paper_style(book.notes.active_spread_meta.paper_style)
+        self.writing.apply_theme(book.notes.theme)
         first_document = self.writing.document()
         first_document.setParent(self)
         self.documents = {book.notes.active_spread: first_document}
@@ -530,6 +703,140 @@ class NoteSheet(QScrollArea):
             self.writing.setGeometry(self.canvas.rect())
         return super().eventFilter(watched, event)
 
+    # ── External Drag & Drop directly onto Book Sheet ──
+    @staticmethod
+    def _can_accept_mime(mime) -> bool:
+        if mime is None:
+            return False
+        if mime.hasImage() or mime.hasFormat("image/gif") or any(mime.hasFormat(m) for m in IMAGE_MIMES):
+            return True
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (*IMAGE_FILES, *VIDEO_FILES):
+                    return True
+        return bool(mime.hasText() and mime.text().strip())
+
+    def dragEnterEvent(self, event) -> None:  # type: ignore[override]
+        if self._can_accept_mime(event.mimeData()):
+            self.book.highlight_sheet(self)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._can_accept_mime(event.mimeData()):
+            self.book.highlight_sheet(self)
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # type: ignore[override]
+        self.book.highlight_sheet(None)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # type: ignore[override]
+        self.book.highlight_sheet(None)
+        mime = event.mimeData()
+        if not self._can_accept_mime(mime):
+            super().dropEvent(event)
+            return
+
+        global_pt = self.viewport().mapToGlobal(event.position().toPoint())
+        local_files = [
+            url.toLocalFile()
+            for url in mime.urls()
+            if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in (*IMAGE_FILES, *VIDEO_FILES)
+        ]
+        notes_mgr = self.book.notes
+        created_note = notes_mgr.new_note(in_book=True)
+        created_note.book_page = self.side
+        pos = self.position_at(global_pt, QPoint(40, 24), created_note, allow_expand=True)
+        created_note.book_position = (pos.x(), pos.y())
+
+        if local_files:
+            first_path = local_files[0]
+            suffix = Path(first_path).suffix.lower()
+            created_note.set_media(first_path)
+            created_note.set_title(Path(first_path).stem)
+            if suffix in IMAGE_FILES:
+                created_note.set_polaroid_mode(True)
+                created_note.book_size = (210, 225)
+        elif mime.hasImage() or any(mime.hasFormat(m) for m in IMAGE_MIMES):
+            img = mime.imageData() if mime.hasImage() else None
+            if isinstance(img, QPixmap):
+                img = img.toImage()
+            if not isinstance(img, QImage) or img.isNull():
+                for m in IMAGE_MIMES:
+                    if mime.hasFormat(m):
+                        img = QImage.fromData(mime.data(m))
+                        if not img.isNull():
+                            break
+            if isinstance(img, QImage) and not img.isNull():
+                buf = QBuffer()
+                buf.open(QIODevice.WriteOnly)
+                if img.save(buf, "PNG"):
+                    asset = notes_mgr.inline_files.store(buf.data(), ".png")
+                    created_note.editor.set_content(OBJECT_CHAR, [{"offset": 0, "source": asset}])
+                    created_note.set_polaroid_mode(True)
+                    created_note.book_size = (210, 225)
+        elif mime.hasText():
+            created_note.editor.setPlainText(mime.text().strip())
+
+        self.book.refresh()
+        if created_note in self.cards:
+            self.cards[created_note].flash()
+        notes_mgr.save_timer.start()
+        event.acceptProposedAction()
+
+    # ── Magnetic Snap & Guide Lines ──
+    def snap_card_position(
+        self,
+        moving_card: PaperNote,
+        desired: QPoint,
+        *,
+        record_guides: bool = True,
+    ) -> QPoint:
+        if QApplication.keyboardModifiers() & Qt.AltModifier:
+            self.clear_snap_guides()
+            return desired
+
+        w, h = moving_card.width(), moving_card.height()
+        x, y = desired.x(), desired.y()
+        snap_xs: list[int] = []
+        snap_ys: list[int] = []
+
+        for note, other in self.cards.items():
+            if other is moving_card or other.isHidden():
+                continue
+            orect = other.geometry()
+            for cand_x, guide_x in (
+                (orect.left(), orect.left()),
+                (orect.right() - w + 1, orect.right()),
+                (orect.right() + 10, orect.right() + 5),
+                (orect.left() - w - 10, orect.left() - 5),
+            ):
+                if abs(x - cand_x) <= SNAP_THRESHOLD:
+                    x = max(MARGIN, cand_x)
+                    snap_xs = [guide_x]
+                    break
+            for cand_y, guide_y in (
+                (orect.top(), orect.top()),
+                (orect.bottom() - h + 1, orect.bottom()),
+                (orect.bottom() + 10, orect.bottom() + 5),
+                (orect.top() - h - 10, orect.top() - 5),
+            ):
+                if abs(y - cand_y) <= SNAP_THRESHOLD:
+                    y = max(MARGIN, cand_y)
+                    snap_ys = [guide_y]
+                    break
+
+        if record_guides:
+            self.writing.set_snap_guides(snap_xs, snap_ys)
+        return QPoint(x, y)
+
+    def clear_snap_guides(self) -> None:
+        self.writing.set_snap_guides([], [])
+
     def _save_writing(self) -> None:
         self.book.notes.set_page_text(self.side, self.writing.toPlainText())
 
@@ -550,8 +857,7 @@ class NoteSheet(QScrollArea):
     def sync_external_text(self, index: int, text: str) -> None:
         doc = self.documents.get(index)
         if doc is not None and doc.toPlainText() != text:
-            cursor = QPlainTextEdit_replace_helper(doc, text)
-            _ = cursor
+            QPlainTextEdit_replace_helper(doc, text)
             if index == self.book.notes.active_spread:
                 self.writing.request_layout()
                 self.writing.viewport().update()
@@ -614,7 +920,8 @@ class NoteSheet(QScrollArea):
                         break
         for note in self.cards.keys() - set(matches):
             card = self.cards.pop(note)
-            card.cancel_drag()
+            if not card.dragging:
+                card.cancel_drag()
             card.hide()
             card.deleteLater()
         ordered_matches = sorted(matches, key=lambda item: item.z_order)
@@ -634,6 +941,7 @@ class NoteSheet(QScrollArea):
             max((rect.bottom() + MARGIN + 1 for rect in occupied), default=0),
         )
         self.writing.set_paper_style(self.book.notes.active_spread_meta.paper_style)
+        self.writing.apply_theme(self.book.notes.theme)
         self._fit_canvas()
         self.queue_flow()
 

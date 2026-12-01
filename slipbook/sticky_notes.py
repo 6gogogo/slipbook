@@ -6,10 +6,22 @@ import sys
 import uuid
 from argparse import ArgumentParser
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, QLockFile, QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QLockFile,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QPolygon, QShortcut
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -29,25 +41,39 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .models import SpreadMeta, coerce_tuple, filter_dataclass_kwargs, now_iso
+from .models import SpreadMeta, coerce_tuple, filter_dataclass_kwargs, now_iso, today_stamp
 from .note_body import InlineFiles, InlineItems, NoteBody, OBJECT_CHAR
 from .note_book import NoteBook
-from .note_disposal import NoteDisposal
-from .note_drawers import TodoFloatingWindow
+from .note_disposal import InlineBurnBanner, NoteDisposal
+from .note_drawers import TodoFloatingWindow, populate_due_presets_menu
 from .note_mark import MarkCorner
 from .note_media import MEDIA_FILTER, NoteMedia
 from .storage import atomic_write_json, read_json
-from .todos import TODO_OPEN, TodoEntry, parse_todos, todo_stats, toggle_todo_at
+from .themes import DEFAULT_THEME_KEY, THEMES, BookTheme, get_theme
+from .todos import (
+    TODO_OPEN,
+    TodoEntry,
+    TodoLedger,
+    format_daily_done_report,
+    format_due_badge,
+    parse_todos,
+    todo_stats,
+    toggle_todo_at,
+)
 
-# 名称、纸面、标题栏、边框。正文使用统一的高对比度墨色。
+# 清透现代粉彩便利贴配色（名称、纸面、顶栏、边框）
 PAPERS = {
-    "yellow": ("奶油黄", "#fff7d9", "#fbecc1", "#dfcd96"),
-    "green": ("薄荷绿", "#eaf6e9", "#deefdb", "#b9d4b5"),
-    "blue": ("雾蓝", "#eaf3fc", "#deebf9", "#b8cde3"),
-    "pink": ("樱花粉", "#fbeef1", "#f6e2e8", "#e1bdc8"),
-    "apricot": ("杏仁橘", "#fdf1e3", "#f8e3ca", "#dfc19f"),
-    "lavender": ("鼠尾草紫", "#f2effa", "#e6e0f5", "#c8bee0"),
+    "yellow": ("清透柠檬", "#FFFDF0", "#FFF3BF", "#E5D07E"),
+    "green": ("薄荷冰绿", "#F1FDF6", "#DCF7E7", "#A3DCBC"),
+    "blue": ("晴空冰蓝", "#F0F7FF", "#DBEAFE", "#9EC5F2"),
+    "pink": ("蜜桃樱粉", "#FFF2F6", "#FFE2EC", "#F0B6CA"),
+    "apricot": ("暖杏柑橘", "#FFF7EF", "#FFE8D1", "#ECC39C"),
+    "lavender": ("丁香雾紫", "#F6F3FF", "#EAE2FF", "#C8B9F2"),
+    "white": ("纯白雪松", "#FFFFFF", "#F1F5F9", "#CBD5E1"),
 }
+
+EDGE_DOCK_SNAP = 14
+EDGE_PEEK_STRIP = 10
 
 
 @dataclass
@@ -73,6 +99,13 @@ class NoteState:
     updated_at: str = field(default_factory=now_iso)
     z_order: int = 0
     wrap_text: bool = True
+    polaroid_mode: bool = False
+    docked_edge: str = ""
+    rolled_up: bool = False
+    expanded_height: int = 240
+    opacity_level: float = 1.0
+    reminder_at: str = ""
+    reminded: bool = False
 
     @classmethod
     def from_dict(cls, raw: object) -> NoteState:
@@ -93,21 +126,38 @@ class NoteState:
             cleaned["z_order"] = 0
         if not isinstance(cleaned.get("wrap_text"), bool):
             cleaned["wrap_text"] = True
+        if not isinstance(cleaned.get("polaroid_mode"), bool):
+            cleaned["polaroid_mode"] = False
+        if cleaned.get("docked_edge") not in ("", "left", "right"):
+            cleaned["docked_edge"] = ""
+        if not isinstance(cleaned.get("rolled_up"), bool):
+            cleaned["rolled_up"] = False
+        if not isinstance(cleaned.get("expanded_height"), int) or cleaned["expanded_height"] < 140:
+            cleaned["expanded_height"] = 240
+        try:
+            op = float(cleaned.get("opacity_level", 1.0))
+            cleaned["opacity_level"] = max(0.45, min(1.0, op))
+        except (TypeError, ValueError):
+            cleaned["opacity_level"] = 1.0
+        if not isinstance(cleaned.get("reminder_at"), str):
+            cleaned["reminder_at"] = ""
+        if not isinstance(cleaned.get("reminded"), bool):
+            cleaned["reminded"] = False
         return cls(**cleaned)
 
 
-def note_icon(fill: str = "#fbecc1", completed: bool = False) -> QIcon:
+def note_icon(fill: str = "#FFF3BF", completed: bool = False) -> QIcon:
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.transparent)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QColor("#796841"))
+        painter.setPen(QColor("#64748B"))
         painter.setBrush(QColor(fill))
-        painter.drawRoundedRect(QRect(4, 4, 24, 24), 5, 5)
+        painter.drawRoundedRect(QRect(4, 4, 24, 24), 6, 6)
         painter.drawLine(10, 13, 22, 13)
         painter.drawLine(10, 18, 19, 18)
         if completed:
-            painter.setBrush(QColor("#c7b37a"))
+            painter.setBrush(QColor("#10B981"))
             painter.drawPolygon(QPolygon([QPoint(20, 4), QPoint(28, 12), QPoint(20, 12)]))
     return QIcon(pixmap)
 
@@ -129,6 +179,7 @@ class StickyNoteWindow(QWidget):
     marked_changed = Signal(bool)
     color_changed = Signal()
     media_changed = Signal(str)
+    polaroid_changed = Signal(bool)
 
     def __init__(self, notes: StickyNotes, state: NoteState, position: QPoint) -> None:
         window_type = Qt.Tool if notes.tray else Qt.Window
@@ -139,6 +190,13 @@ class StickyNoteWindow(QWidget):
         self.updated_at = state.updated_at
         self.z_order = state.z_order
         self.wrap_text = state.wrap_text
+        self.polaroid_mode = state.polaroid_mode
+        self.docked_edge = state.docked_edge
+        self.rolled_up = state.rolled_up
+        self.expanded_height = state.expanded_height
+        self.opacity_level = state.opacity_level
+        self.reminder_at = state.reminder_at
+        self.reminded = state.reminded
         self.custom_title = state.title
         self.completed = state.completed
         self.marked = state.marked
@@ -153,13 +211,25 @@ class StickyNoteWindow(QWidget):
         self.media_path = state.media_path
         self.kept_visible = state.visible and not self.trashed
         self._hovered = False
+        self._peeking = False
         self._drag_origin = QPoint()
         self._drag_geometry = QRect()
         self._moving_note = False
+
+        self._slide_anim = QPropertyAnimation(self, b"pos", self)
+        self._slide_anim.setDuration(165)
+        self._slide_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._tuck_timer = QTimer(self, singleShot=True, interval=260)
+        self._tuck_timer.timeout.connect(self._maybe_tuck_to_edge)
+
         self.setObjectName("StickyNote")
         self.setAttribute(Qt.WA_Hover, True)
         self.setMinimumSize(232, 148)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, state.pinned)
+        self.setWindowOpacity(self.opacity_level)
+
+        self.burn_banner = InlineBurnBanner(self)
+        self.burn_banner.confirmed.connect(lambda: self.notes.burn_note_now(self, self))
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
@@ -168,7 +238,7 @@ class StickyNoteWindow(QWidget):
         header.setObjectName("NoteHeader")
         header.setFixedHeight(35)
         header.setCursor(Qt.SizeAllCursor)
-        header.setToolTip("拖动便签 · 拖到便签簿任意一页可收起")
+        header.setToolTip("拖动便签 · 贴到屏幕左右边缘可自动收起 · 双击顶栏卷起")
         bar = QHBoxLayout(header)
         bar.setContentsMargins(7, 0, 5, 0)
         bar.setSpacing(2)
@@ -193,6 +263,7 @@ class StickyNoteWindow(QWidget):
         bar.addWidget(title, 1)
 
         self._add_button(bar, "☑", "设为待办 / 取消待办", self._toggle_todo_line)
+        self.roll_button = self._add_button(bar, "▴", "卷起成标题条 / 展开", self.toggle_rolled_up)
         self._add_button(bar, "＋", "新建便签（Ctrl+N）", self.notes.new_note)
         self.pin_button = self._add_button(bar, "\ue718", "置顶", self._toggle_pin)
         self.pin_button.setFont(QFont("Segoe MDL2 Assets", 10))
@@ -204,7 +275,7 @@ class StickyNoteWindow(QWidget):
 
         self.editor = NoteBody(notes.inline_files)
         self.editor.setFont(QFont("Microsoft YaHei UI", 11))
-        self.editor.setPlaceholderText("写点什么…（输入 [] 空格可建待办）")
+        self.editor.setPlaceholderText("写点什么…（输入 [] 空格建待办）")
         self.editor.set_content(state.text, state.inline_media)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.editor.setMinimumHeight(28)
@@ -216,9 +287,10 @@ class StickyNoteWindow(QWidget):
         self.media = NoteMedia()
         layout.addWidget(self.media, 2)
         self.media.set_source(self.media_path)
-        self.media_changed.connect(self.media.set_source)
+        self.media_changed.connect(lambda _: self._apply_mode_visibility())
 
-        footer = QHBoxLayout()
+        self.footer_frame = QWidget()
+        footer = QHBoxLayout(self.footer_frame)
         self.mark_corner = MarkCorner(self, self)
         footer.setContentsMargins(self.mark_corner.width() + 2, 0, 4, 2)
         footer.setSpacing(4)
@@ -232,6 +304,11 @@ class StickyNoteWindow(QWidget):
         self.todo_progress.hide()
         footer.addWidget(self.todo_progress)
 
+        self.reminder_badge = QLabel()
+        self.reminder_badge.setObjectName("NoteReminderBadge")
+        self.reminder_badge.hide()
+        footer.addWidget(self.reminder_badge)
+
         self.save_status = QLabel()
         self.save_status.setObjectName("SaveStatus")
         self.editor.paste_error.connect(self.save_status.setText)
@@ -240,7 +317,7 @@ class StickyNoteWindow(QWidget):
         grip = self.grip = QSizeGrip(self)
         grip.setFixedSize(15, 15)
         footer.addWidget(grip)
-        layout.addLayout(footer)
+        layout.addWidget(self.footer_frame)
 
         self.fold = FoldedCorner(self)
         self.fold.setFixedSize(23, 22)
@@ -249,14 +326,23 @@ class StickyNoteWindow(QWidget):
         self._apply_theme()
         self._update_completion()
         self._update_todo_progress()
+        self._update_reminder_badge()
         self._update_title()
         header.installEventFilter(self)
         grip.installEventFilter(self)
         QShortcut(QKeySequence.New, self, activated=self.notes.new_note)
         QShortcut(QKeySequence.Close, self, activated=self.close)
+
         geometry = QRect(*state.geometry) if state.geometry else QRect(position.x(), position.y(), 320, 240)
         self.setGeometry(geometry)
-        self.fit_to_screen()
+        if not self.docked_edge:
+            self.fit_to_screen()
+        self._apply_mode_visibility()
+        if self.rolled_up:
+            self.setMinimumHeight(37)
+            self.resize(self.width(), 37)
+        if self.docked_edge:
+            QTimer.singleShot(50, self, self._tuck_immediately)
 
     def _add_button(self, layout: QHBoxLayout, glyph: str, label: str, action) -> QToolButton:
         button = QToolButton()
@@ -265,31 +351,199 @@ class StickyNoteWindow(QWidget):
         button.setCursor(Qt.ArrowCursor)
         button.setToolTip(label)
         button.setAccessibleName(label)
-        button.setFixedSize(26, 26)
+        button.setFixedSize(25, 25)
         button.clicked.connect(action)
         layout.addWidget(button)
         return button
 
     def _toggle_todo_line(self) -> None:
-        self.editor.toggle_current_line_todo()
+        if not self.rolled_up and not self.polaroid_mode:
+            self.editor.toggle_current_line_todo()
 
     def _on_editor_changed(self) -> None:
         self.updated_at = now_iso()
         self._update_todo_progress()
+        if self.polaroid_mode:
+            self._apply_mode_visibility()
         self.changed.emit()
 
     def _update_todo_progress(self) -> None:
         done_cnt, total_cnt = todo_stats(self.editor.toPlainText())
-        if total_cnt > 0:
+        if total_cnt > 0 and not self.polaroid_mode:
             self.todo_progress.setText(f"{done_cnt}/{total_cnt} 待办")
             self.todo_progress.show()
         else:
             self.todo_progress.hide()
 
+    def _update_reminder_badge(self) -> None:
+        if self.reminder_at:
+            txt, _ = format_due_badge(self.reminder_at)
+            self.reminder_badge.setText(txt)
+            self.reminder_badge.show()
+        else:
+            self.reminder_badge.hide()
+
+    def set_reminder(self, iso_val: str) -> None:
+        self.reminder_at = iso_val
+        self.reminded = False
+        self._update_reminder_badge()
+        self.changed.emit()
+
+    def populate_reminder_menu(self, menu: QMenu) -> None:
+        populate_due_presets_menu(menu, self.reminder_at, self.set_reminder)
+
+    # ── Roll-up (Shade) & Polaroid & Opacity ──
+    def toggle_rolled_up(self) -> None:
+        self.rolled_up = not self.rolled_up
+        if self.rolled_up:
+            if self.height() >= 120:
+                self.expanded_height = self.height()
+            self._apply_mode_visibility()
+            self.setMinimumHeight(37)
+            self.resize(self.width(), 37)
+        else:
+            self.setMinimumHeight(148)
+            self._apply_mode_visibility()
+            self.resize(self.width(), max(148, self.expanded_height))
+        self.roll_button.setText("▾" if self.rolled_up else "▴")
+        self.changed.emit()
+
+    def set_polaroid_mode(self, enabled: bool) -> None:
+        if self.polaroid_mode != enabled:
+            self.polaroid_mode = enabled
+            if enabled and self.rolled_up:
+                self.toggle_rolled_up()
+            self._apply_mode_visibility()
+            self._apply_theme()
+            self.polaroid_changed.emit(enabled)
+            self.changed.emit()
+
+    def _effective_media_path(self) -> str:
+        if self.media_path:
+            return self.media_path
+        _, inline_items = self.editor.content()
+        for item in inline_items:
+            src = item.get("source")
+            if isinstance(src, str):
+                p = self.notes.inline_files.path(src)
+                if p and p.is_file():
+                    return str(p)
+        return ""
+
+    def _apply_mode_visibility(self) -> None:
+        self.roll_button.setText("▾" if self.rolled_up else "▴")
+        if self.rolled_up:
+            self.editor.hide()
+            self.media.hide()
+            self.footer_frame.hide()
+            self.mark_corner.hide()
+            self.fold.hide()
+            return
+
+        self.footer_frame.show()
+        self.mark_corner.show()
+        self.fold.setVisible(self.completed)
+        if self.polaroid_mode:
+            self.editor.hide()
+            eff = self._effective_media_path()
+            self.media.set_source(eff)
+            self.media.show()
+            if not eff:
+                self.media.picture.setText("📷 从菜单添加或粘贴图片")
+        else:
+            self.editor.show()
+            self.media.set_source(self.media_path)
+
+    def set_opacity_level(self, val: float) -> None:
+        self.opacity_level = max(0.45, min(1.0, round(val, 2)))
+        self.setWindowOpacity(self.opacity_level)
+        self.changed.emit()
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        if event.modifiers() & Qt.AltModifier:
+            delta = 0.06 if event.angleDelta().y() > 0 else -0.06
+            self.set_opacity_level(self.opacity_level + delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    # ── Edge Peek (Screen-Edge Auto-Hide & Slide Out) ──
+    def _screen_bounds(self) -> QRect:
+        screen = QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def _update_edge_dock_after_move(self) -> None:
+        bounds = self._screen_bounds()
+        rect = self.geometry()
+        if rect.left() <= bounds.left() + EDGE_DOCK_SNAP:
+            self.docked_edge = "left"
+            self._peeking = True
+            self.move(bounds.left(), max(bounds.top(), min(rect.y(), bounds.bottom() - rect.height())))
+            self._tuck_timer.start()
+        elif rect.right() >= bounds.right() - EDGE_DOCK_SNAP:
+            self.docked_edge = "right"
+            self._peeking = True
+            self.move(bounds.right() - rect.width() + 1, max(bounds.top(), min(rect.y(), bounds.bottom() - rect.height())))
+            self._tuck_timer.start()
+        else:
+            self.docked_edge = ""
+            self._peeking = False
+        self.changed.emit()
+
+    def _tuck_x(self) -> int:
+        bounds = self._screen_bounds()
+        if self.docked_edge == "left":
+            return bounds.left() - self.width() + EDGE_PEEK_STRIP
+        return bounds.right() - EDGE_PEEK_STRIP + 1
+
+    def _peek_x(self) -> int:
+        bounds = self._screen_bounds()
+        if self.docked_edge == "left":
+            return bounds.left()
+        return bounds.right() - self.width() + 1
+
+    def _tuck_immediately(self) -> None:
+        if self.docked_edge:
+            self._peeking = False
+            self.move(self._tuck_x(), self.y())
+
+    def _slide_to_x(self, target_x: int) -> None:
+        if self.x() == target_x:
+            return
+        self._slide_anim.stop()
+        self._slide_anim.setStartValue(self.pos())
+        self._slide_anim.setEndValue(QPoint(target_x, self.y()))
+        self._slide_anim.start()
+
+    def _maybe_tuck_to_edge(self) -> None:
+        if not self.docked_edge or self._hovered or self._moving_note:
+            return
+        if self.editor.hasFocus() or self.title_field.hasFocus():
+            return
+        self._peeking = False
+        self._slide_to_x(self._tuck_x())
+
+    def peek_from_edge(self) -> None:
+        if self.docked_edge:
+            self._tuck_timer.stop()
+            self._peeking = True
+            self._slide_to_x(self._peek_x())
+
+    def pulse_alert(self) -> None:
+        self.peek_from_edge()
+        orig = self.pos()
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(320)
+        anim.setKeyValueAt(0.0, orig)
+        anim.setKeyValueAt(0.25, orig + QPoint(-8, 0))
+        anim.setKeyValueAt(0.5, orig + QPoint(8, 0))
+        anim.setKeyValueAt(0.75, orig + QPoint(-5, 0))
+        anim.setKeyValueAt(1.0, orig)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
+
     def fit_to_screen(self) -> None:
         rect = self.geometry()
-        screen = QApplication.screenAt(rect.center()) or QApplication.primaryScreen()
-        bounds = screen.availableGeometry()
+        bounds = self._screen_bounds()
         width = min(rect.width(), bounds.width())
         height = min(rect.height(), bounds.height())
         x = max(bounds.x(), min(rect.x(), bounds.right() - width + 1))
@@ -297,12 +551,16 @@ class StickyNoteWindow(QWidget):
         self.setGeometry(x, y, width, height)
 
     def _apply_theme(self) -> None:
-        _, paper, header, border = PAPERS[self.color]
+        _, paper, header, border = (
+            ("拍立得", "#FFFFFF", "#F1F5F9", "#CBD5E1")
+            if self.polaroid_mode
+            else PAPERS[self.color]
+        )
         chrome = self._hovered or self.isActiveWindow()
-        btn_fg = "#514936" if chrome else "rgba(81, 73, 54, 65)"
-        handle_fg = "#766643" if chrome else "rgba(118, 102, 67, 45)"
+        btn_fg = "#334155" if chrome else "rgba(51, 65, 85, 55)"
+        handle_fg = "#64748B" if chrome else "rgba(100, 116, 139, 45)"
         header_bg = header if chrome else paper
-        header_sep = border if chrome else "rgba(0, 0, 0, 15)"
+        header_sep = border if chrome else "rgba(15, 23, 42, 14)"
 
         self.setWindowIcon(note_icon(header, self.completed))
         self.fold.update()
@@ -311,23 +569,27 @@ class StickyNoteWindow(QWidget):
             QFrame#NoteHeader {{ background: {header_bg}; border-bottom: 1px solid {header_sep}; }}
             QLabel#NoteHandle {{ color: {handle_fg}; font: 15px 'Segoe UI Symbol'; }}
             QLineEdit#NoteTitle {{
-                color: #4a4230; font: 600 12px 'Microsoft YaHei UI';
+                color: #1E293B; font: 600 12px 'Microsoft YaHei UI';
                 background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 4px;
-                placeholder-text-color: {'#7f7662' if chrome else 'rgba(127,118,98,0)'};
+                placeholder-text-color: {'#64748B' if chrome else 'rgba(100,116,139,0)'};
             }}
             QLineEdit#NoteTitle:hover, QLineEdit#NoteTitle:focus {{ border-color: {border}; background: {paper}; }}
             QToolButton {{ background: transparent; border: 0; border-radius: 4px; color: {btn_fg}; }}
-            QToolButton:hover, QToolButton:focus {{ background: rgba(61, 51, 32, 24); color: #2b2419; }}
-            QToolButton:checked {{ background: rgba(61, 51, 32, 38); color: #262018; }}
+            QToolButton:hover, QToolButton:focus {{ background: rgba(15, 23, 42, 18); color: #0F172A; }}
+            QToolButton:checked {{ background: rgba(37, 99, 235, 32); color: #1D4ED8; }}
             QTextEdit {{
-                background: {paper}; color: #25241f; border: 0;
-                placeholder-text-color: #7c7461; selection-background-color: #65583c; selection-color: white;
+                background: {paper}; color: #1E232B; border: 0;
+                placeholder-text-color: #94A3B8; selection-background-color: #2563EB; selection-color: white;
             }}
             QLabel#NoteTodoProgress {{
-                color: #6f5a34; font: 600 10.5px 'Microsoft YaHei UI';
-                background: rgba(120, 96, 52, 20); border-radius: 5px; padding: 1px 6px;
+                color: #334155; font: 600 10.5px 'Microsoft YaHei UI';
+                background: rgba(15, 23, 42, 14); border-radius: 5px; padding: 1px 6px;
             }}
-            QLabel#SaveStatus {{ color: #8c3329; font-size: 11px; }}
+            QLabel#NoteReminderBadge {{
+                color: #1D4ED8; font: 600 10.5px 'Microsoft YaHei UI';
+                background: rgba(37, 99, 235, 18); border-radius: 5px; padding: 1px 6px;
+            }}
+            QLabel#SaveStatus {{ color: #E11D48; font-size: 11px; }}
         """)
 
     def set_color(self, color: str) -> None:
@@ -354,7 +616,7 @@ class StickyNoteWindow(QWidget):
             cleaned = line.lstrip("☐☑ ").strip()
             if cleaned:
                 return cleaned[:48] + "…" if len(cleaned) > 48 else cleaned
-        return "媒体便签" if (self.editor.content()[1] or self.media_path) else "空白便签"
+        return "照片贴纸" if (self.editor.content()[1] or self.media_path) else "空白便签"
 
     def _title_edited(self, title: str) -> None:
         title = title.strip()
@@ -392,7 +654,7 @@ class StickyNoteWindow(QWidget):
             self.changed.emit()
 
     def _update_completion(self) -> None:
-        self.fold.setVisible(self.completed)
+        self.fold.setVisible(self.completed and not self.rolled_up)
         self.editor.setViewportMargins(10, 7, 24 if self.completed else 8, 0)
         self.setWindowIcon(note_icon(PAPERS[self.color][2], self.completed))
         self.done_button.setChecked(self.completed)
@@ -419,15 +681,30 @@ class StickyNoteWindow(QWidget):
         menu.addAction("打开便签簿", self.notes.open_book)
         menu.addAction("打开待办清单", self.notes.open_todo_window)
         menu.addAction("编辑标题", self.edit_title)
-        menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
+        if not self.polaroid_mode:
+            menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
+        menu.addAction("展开便签" if self.rolled_up else "卷起成标题条", self.toggle_rolled_up)
+        polaroid_act = menu.addAction("📷 拍立得照片贴纸模式")
+        polaroid_act.setCheckable(True)
+        polaroid_act.setChecked(self.polaroid_mode)
+        polaroid_act.triggered.connect(self.set_polaroid_mode)
+
         menu.addSeparator()
         self.populate_color_menu(menu.addMenu("纸张颜色"))
-        self.populate_media_menu(menu.addMenu("附件"), self)
+        opacity_menu = menu.addMenu("窗口透明度（Alt+滚轮）")
+        for label, val in (("100% 不透明", 1.0), ("90%", 0.9), ("80%", 0.8), ("70%", 0.7), ("55%", 0.55)):
+            op_act = opacity_menu.addAction(label)
+            op_act.setCheckable(True)
+            op_act.setChecked(abs(self.opacity_level - val) < 0.04)
+            op_act.triggered.connect(lambda _=False, v=val: self.set_opacity_level(v))
+
+        self.populate_media_menu(menu.addMenu("附件 / 照片"), self)
+        self.populate_reminder_menu(menu.addMenu("⏰ 便签提醒"))
         self.notes.populate_note_list(menu.addMenu("便签列表"))
         menu.addSeparator()
         menu.addAction("收纳归档", lambda: self.notes.set_archived(self, True))
         menu.addAction("移到纸篓", lambda: self.notes.move_to_trash(self, self))
-        menu.addAction("永久删除（烧毁）…", lambda: self.notes.delete_note(self, self))
+        menu.addAction("🔥 按住点火烧毁…", self.burn_banner.arm)
         menu.exec(self.menu_button.mapToGlobal(self.menu_button.rect().bottomLeft()))
 
     def populate_color_menu(self, colors: QMenu) -> None:
@@ -456,12 +733,17 @@ class StickyNoteWindow(QWidget):
 
     def snapshot(self) -> NoteState:
         text, inline_media = self.editor.content()
+        geom_rect = self.geometry()
+        if self.docked_edge:
+            geom_rect.moveLeft(self._peek_x())
+        if not self.rolled_up and geom_rect.height() >= 120:
+            self.expanded_height = geom_rect.height()
         return NoteState(
             text=text,
             color=self.color,
             pinned=self.pin_button.isChecked(),
             visible=self.kept_visible,
-            geometry=self.geometry().getRect(),
+            geometry=geom_rect.getRect(),
             title=self.custom_title,
             completed=self.completed,
             marked=self.marked,
@@ -478,15 +760,26 @@ class StickyNoteWindow(QWidget):
             updated_at=self.updated_at,
             z_order=self.z_order,
             wrap_text=self.wrap_text,
+            polaroid_mode=self.polaroid_mode,
+            docked_edge=self.docked_edge,
+            rolled_up=self.rolled_up,
+            expanded_height=self.expanded_height,
+            opacity_level=self.opacity_level,
+            reminder_at=self.reminder_at,
+            reminded=self.reminded,
         )
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = True
+        if self.docked_edge:
+            self.peek_from_edge()
         self._apply_theme()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # type: ignore[override]
         self._hovered = False
+        if self.docked_edge:
+            self._tuck_timer.start()
         self._apply_theme()
         super().leaveEvent(event)
 
@@ -495,9 +788,10 @@ class StickyNoteWindow(QWidget):
         if watched is self.header or watched is self.grip:
             if watched is self.header and kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
                 self._drag_geometry = QRect()
-                self.edit_title()
+                self.toggle_rolled_up()
                 return True
             if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                self._slide_anim.stop()
                 self._drag_origin = event.globalPosition().toPoint()
                 self._drag_geometry = self.geometry()
                 self._moving_note = False
@@ -509,14 +803,19 @@ class StickyNoteWindow(QWidget):
                     self._moving_note = self._moving_note or offset.manhattanLength() >= QApplication.startDragDistance()
                     if self._moving_note and self.notes.book:
                         self.notes.book.offer_drop(event.globalPosition().toPoint())
-                else:
+                elif not self.rolled_up:
                     self.resize(self._drag_geometry.width() + offset.x(), self._drag_geometry.height() + offset.y())
                 return True
             if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
-                if self._moving_note and self.notes.book:
-                    self.notes.book.finish_drop(self, event.globalPosition().toPoint(), self._drag_geometry)
+                was_moving = self._moving_note
+                drag_geom = QRect(self._drag_geometry)
                 self._drag_geometry = QRect()
                 self._moving_note = False
+                if was_moving:
+                    if self.notes.book and self.notes.book.sheet_at(event.globalPosition().toPoint()):
+                        self.notes.book.finish_drop(self, event.globalPosition().toPoint(), drag_geom)
+                        return True
+                    self._update_edge_dock_after_move()
                 return True
         return super().eventFilter(watched, event)
 
@@ -528,6 +827,9 @@ class StickyNoteWindow(QWidget):
         super().resizeEvent(event)
         self.fold.move(self.width() - self.fold.width() - 1, self.header.height() + 1)
         self.fold.raise_()
+        if self.burn_banner.isVisible():
+            self.burn_banner.setGeometry(1, self.height() - self.burn_banner.height() - 1, self.width() - 2, self.burn_banner.height())
+            self.burn_banner.raise_()
         self.changed.emit()
 
     def changeEvent(self, event) -> None:  # type: ignore[override]
@@ -536,6 +838,8 @@ class StickyNoteWindow(QWidget):
             self._apply_theme()
             if self.isActiveWindow():
                 self.activated.emit()
+            elif self.docked_edge:
+                self._tuck_timer.start()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self.notes.quitting:
@@ -551,6 +855,7 @@ class StickyNoteWindow(QWidget):
 
 class StickyNotes(QObject):
     todos_changed = Signal()
+    theme_changed = Signal(object)
 
     def __init__(self, app: QApplication, path: Path) -> None:
         super().__init__(app)
@@ -565,6 +870,8 @@ class StickyNotes(QObject):
         self.disposals: set[NoteDisposal] = set()
         self.spreads = [{"left": "", "right": ""}]
         self.spread_metas: list[SpreadMeta] = [SpreadMeta()]
+        self.todo_ledger = TodoLedger()
+        self.theme_key = DEFAULT_THEME_KEY
         self.active_spread = 0
         self.show_completed_on_page = True
         self._todo_win_geom: tuple[int, int, int, int] | None = None
@@ -572,11 +879,24 @@ class StickyNotes(QObject):
         self._todo_win_visible = False
         self._z_counter = 0
         self.quitting = False
+
         self.save_timer = QTimer(self, singleShot=True, interval=350)
         self.save_timer.timeout.connect(self.save)
         self.todo_timer = QTimer(self, singleShot=True, interval=80)
         self.todo_timer.timeout.connect(self.todos_changed)
+        self.reminder_timer = QTimer(self, interval=10000)
+        self.reminder_timer.timeout.connect(self.check_reminders)
         self.app.aboutToQuit.connect(self._save_pending)
+
+    @property
+    def theme(self) -> BookTheme:
+        return get_theme(self.theme_key)
+
+    def set_theme(self, key: str) -> None:
+        if key in THEMES and key != self.theme_key:
+            self.theme_key = key
+            self.theme_changed.emit(self.theme)
+            self.save_timer.start()
 
     def start(self, in_book: bool = False, *, in_todos: bool = False) -> None:
         saved = read_json(self.path)
@@ -595,6 +915,9 @@ class StickyNotes(QObject):
                 SpreadMeta.from_dict(raw_metas[i]) if isinstance(raw_metas, list) and i < len(raw_metas) else SpreadMeta()
                 for i in range(len(self.spreads))
             ]
+            self.todo_ledger = TodoLedger(saved.get("todo_ledger"))
+            if isinstance(saved.get("theme_key"), str) and saved["theme_key"] in THEMES:
+                self.theme_key = saved["theme_key"]
             active = saved.get("active_spread", 0)
             if isinstance(active, int) and 0 <= active < len(self.spreads):
                 self.active_spread = active
@@ -623,6 +946,9 @@ class StickyNotes(QObject):
             window = self._create_window(state)
             if window.kept_visible and not state.archived:
                 window.show()
+
+        self.collect_all_todos()
+        self.reminder_timer.start()
 
         if self._todo_win_visible:
             self.open_todo_window()
@@ -664,7 +990,7 @@ class StickyNotes(QObject):
     def color_swatch(color: str) -> str:
         if color in PAPERS:
             return PAPERS[color][3]
-        return "#9c8861"
+        return "#64748B"
 
     # ── Spread Metadata Management ──
     def _ensure_spread_metas(self) -> None:
@@ -733,13 +1059,13 @@ class StickyNotes(QObject):
         self.active_spread_meta.paper_style = style
         self.save_timer.start()
 
-    # ── Todo Aggregation & Two-Way Sync ──
+    # ── Todo Aggregation, Timestamps, Reminders & Daily Report ──
     def collect_all_todos(self) -> list[TodoEntry]:
-        items: list[TodoEntry] = []
+        raw_items: list[TodoEntry] = []
         for window in reversed(self.windows):
             if window.trashed:
                 continue
-            items.extend(
+            raw_items.extend(
                 parse_todos(
                     window.editor.toPlainText(),
                     source_kind="note",
@@ -758,7 +1084,7 @@ class StickyNotes(QObject):
             for side in ("left", "right"):
                 header = meta.left_header if side == "left" else meta.right_header
                 title = f"{header}（日记）" if header else ("左页日记" if side == "left" else "右页日记")
-                items.extend(
+                raw_items.extend(
                     parse_todos(
                         spread[side],
                         source_kind="diary",
@@ -769,7 +1095,10 @@ class StickyNotes(QObject):
                         side=side,
                     )
                 )
-        return items
+        enriched, dirty = self.todo_ledger.sync_and_enrich(raw_items)
+        if dirty:
+            self.save_timer.start()
+        return enriched
 
     def toggle_todo_entry(self, entry: TodoEntry) -> bool:
         if entry.source_kind == "note":
@@ -778,6 +1107,7 @@ class StickyNotes(QObject):
                 return False
             changed = target.editor.toggle_todo_at_line(entry.line_index)
             if changed:
+                self.collect_all_todos()
                 self.todo_timer.start()
             return changed
 
@@ -796,10 +1126,80 @@ class StickyNotes(QObject):
             self.spreads[spread_idx][side] = updated_text
             if self.book is not None:
                 self.book.sheets[side].sync_external_text(spread_idx, updated_text)
+            self.collect_all_todos()
             self.save_timer.start()
             self.todo_timer.start()
             return True
         return False
+
+    def toggle_todo_star(self, entry: TodoEntry) -> None:
+        self.todo_ledger.toggle_star(entry.ledger_key)
+        self.save_timer.start()
+        self.todo_timer.start()
+
+    def set_todo_due(self, entry: TodoEntry, due_iso: str) -> None:
+        self.todo_ledger.set_due(entry.ledger_key, due_iso)
+        self.save_timer.start()
+        self.todo_timer.start()
+
+    def write_today_done_to_diary(self) -> bool:
+        report = format_daily_done_report(self.collect_all_todos())
+        if not report:
+            return False
+        spread_idx = self.active_spread
+        side = "right" if self.spreads[spread_idx]["left"].strip() and not self.spreads[spread_idx]["right"].strip() else "left"
+        current = self.spreads[spread_idx][side]
+        header_line = report.splitlines()[0]
+        if header_line in current:
+            # Replace existing today's review block cleanly
+            idx = current.index(header_line)
+            updated = current[:idx].rstrip() + ("\n\n" if idx > 0 else "") + report
+        else:
+            sep = "\n\n" if current.strip() else ""
+            updated = f"{current.rstrip()}{sep}{report}"
+        self.spreads[spread_idx][side] = updated
+        meta = self.spread_meta(spread_idx)
+        if side == "left" and not meta.left_header:
+            meta.left_header = today_stamp()
+        elif side == "right" and not meta.right_header:
+            meta.right_header = today_stamp()
+        if self.book is not None:
+            self.book.sheets[side].sync_external_text(spread_idx, updated)
+            self.book.refresh()
+        self.save_timer.start()
+        return True
+
+    def check_reminders(self, *, now: datetime | None = None) -> list[str]:
+        current = now or datetime.now()
+        alerts: list[str] = []
+
+        # 1. Check note-level reminders
+        for w in self.windows:
+            if w.trashed or w.archived or w.completed or not w.reminder_at or w.reminded:
+                continue
+            try:
+                dt = datetime.fromisoformat(w.reminder_at)
+            except ValueError:
+                continue
+            if dt <= current:
+                w.reminded = True
+                self.reveal(w)
+                w.pulse_alert()
+                alerts.append(w.display_title())
+
+        # 2. Check todo-item reminders
+        due_todos = self.todo_ledger.due_candidates(self.collect_all_todos(), now=current)
+        if due_todos:
+            self.open_todo_window()
+            for t in due_todos:
+                alerts.append(t.content)
+
+        if alerts:
+            if self.tray is not None:
+                self.tray.showMessage("Slipbook 提醒", "\n".join(alerts[:3]), QSystemTrayIcon.Information, 5000)
+            self.save_timer.start()
+            self.todo_timer.start()
+        return alerts
 
     def quick_add_todo(self, content: str) -> StickyNoteWindow:
         target = next(
@@ -820,6 +1220,7 @@ class StickyNotes(QObject):
         existing, inline_items = target.editor.content()
         prefix = "\n" if existing and not existing.endswith("\n") else ""
         target.editor.set_content(f"{existing}{prefix}{TODO_OPEN} {content}", inline_items)
+        self.collect_all_todos()
         if self.book and self.book.isVisible():
             self.book.refresh()
         self.save_timer.start()
@@ -833,6 +1234,7 @@ class StickyNotes(QObject):
                 return
             if prefer_desktop and target.isVisible() and not target.archived:
                 self.reveal(target)
+                target.peek_from_edge()
                 target.editor.flash_line(entry.line_index)
                 return
             self.open_book()
@@ -888,13 +1290,16 @@ class StickyNotes(QObject):
     def reveal(self, window: StickyNoteWindow) -> None:
         if window.trashed:
             return
-        window.fit_to_screen()
+        if not window.docked_edge:
+            window.fit_to_screen()
         window.kept_visible = True
         self.recent = window
         window.showNormal()
+        window.peek_from_edge()
         window.raise_()
         window.activateWindow()
-        window.editor.setFocus()
+        if not window.rolled_up and not window.polaroid_mode:
+            window.editor.setFocus()
         self.save_timer.start()
         self.todo_timer.start()
 
@@ -935,6 +1340,12 @@ class StickyNotes(QObject):
         self.tray_menu.addAction("打开便签簿", self.open_book)
         self.tray_menu.addAction("打开待办清单（桌面小窗）", self.open_todo_window)
         self.tray_menu.addAction("新建便签", self.new_note)
+        theme_menu = self.tray_menu.addMenu("切换主题配色")
+        for key, th in THEMES.items():
+            act = theme_menu.addAction(th.name)
+            act.setCheckable(True)
+            act.setChecked(self.theme_key == key)
+            act.triggered.connect(lambda _=False, k=key: self.set_theme(k))
         self.populate_note_list(self.tray_menu.addMenu("便签列表"))
         self.tray_menu.addSeparator()
         self.tray_menu.addAction("打开纸篓", self.open_trash)
@@ -966,7 +1377,16 @@ class StickyNotes(QObject):
     def move_to_trash(self, window: StickyNoteWindow, source: QWidget) -> None:
         if window.trashed:
             return
-        effect = self._disposal_effect(window, source, trash=True)
+        in_book = self.book is not None and (source is self.book or self.book.isAncestorOf(source))
+        target_pt = self.book.trash_button_global_center() if in_book else None
+        landed_cb = self.book.pulse_trash_button if (in_book and self.book is not None) else None
+        effect = self._disposal_effect(
+            window,
+            source,
+            trash=True,
+            target_global=target_pt,
+            on_landed=landed_cb,
+        )
         window.trashed = True
         if not self.stow(window):
             window.trashed = False
@@ -986,24 +1406,9 @@ class StickyNotes(QObject):
         window.trashed = True
         return False
 
-    def empty_trash(self) -> None:
+    def empty_trash_now(self) -> None:
         trashed = [w for w in self.windows if w.trashed]
         if not trashed:
-            return
-        parent = self.book if (self.book and self.book.isVisible()) else None
-        dialog = QMessageBox(
-            QMessageBox.Warning,
-            "清空纸篓",
-            f"永久烧毁纸篓中的 {len(trashed)} 张便签？此操作无法恢复。",
-            parent=parent,
-        )
-        burn = dialog.addButton("清空烧毁", QMessageBox.DestructiveRole)
-        cancel = dialog.addButton("取消", QMessageBox.RejectRole)
-        dialog.setDefaultButton(cancel)
-        dialog.exec()
-        confirmed = dialog.clickedButton() is burn
-        dialog.deleteLater()
-        if not confirmed:
             return
         kept = [w for w in self.windows if not w.trashed]
         previous = list(self.windows)
@@ -1019,22 +1424,9 @@ class StickyNotes(QObject):
         self._refresh_book()
         self.todo_timer.start()
 
-    def delete_note(self, window: StickyNoteWindow, source: QWidget) -> None:
-        dialog = QMessageBox(
-            QMessageBox.Warning,
-            "永久删除便签",
-            f"烧毁「{window.display_title()}」后无法恢复。",
-            parent=source,
-        )
-        dialog.setTextFormat(Qt.PlainText)
-        burn = dialog.addButton("烧毁", QMessageBox.DestructiveRole)
-        cancel = dialog.addButton("取消", QMessageBox.RejectRole)
-        dialog.setDefaultButton(cancel)
-        dialog.exec()
-        confirmed = dialog.clickedButton() is burn
-        dialog.deleteLater()
-        if not confirmed:
-            return
+    def burn_note_now(self, window: StickyNoteWindow, source: QWidget) -> bool:
+        if window not in self.windows:
+            return False
         effect = self._disposal_effect(window, source, trash=False)
         index = self.windows.index(window)
         self.windows.pop(index)
@@ -1042,7 +1434,7 @@ class StickyNotes(QObject):
             self.windows.insert(index, window)
             window.save_status.setText("保存失败，便签尚未删除")
             self._discard_effect(effect)
-            return
+            return False
         if self.recent is window:
             self.recent = None
         window.hide()
@@ -1050,6 +1442,10 @@ class StickyNotes(QObject):
         self._show_book_if_no_windows()
         self._play_disposal(effect)
         self.todo_timer.start()
+        return True
+
+    def delete_note(self, window: StickyNoteWindow, source: QWidget) -> None:
+        self.burn_note_now(window, source)
 
     def _show_book_if_no_windows(self) -> None:
         if (
@@ -1061,9 +1457,22 @@ class StickyNotes(QObject):
             self.open_book()
 
     @staticmethod
-    def _disposal_effect(window: StickyNoteWindow, source: QWidget, *, trash: bool) -> NoteDisposal | None:
+    def _disposal_effect(
+        window: StickyNoteWindow,
+        source: QWidget,
+        *,
+        trash: bool,
+        target_global: QPoint | None = None,
+        on_landed=None,
+    ) -> NoteDisposal | None:
         if source.isVisible():
-            return NoteDisposal(source, window.paper_colors[0], trash=trash)
+            return NoteDisposal(
+                source,
+                window.paper_colors[0],
+                trash=trash,
+                target_global=target_global,
+                on_landed=on_landed,
+            )
         return None
 
     @staticmethod
@@ -1109,6 +1518,8 @@ class StickyNotes(QObject):
             "page_text": self.spreads[0],
             "extra_spreads": self.spreads[1:],
             "spread_metas": [meta.to_dict() for meta in self.spread_metas],
+            "todo_ledger": self.todo_ledger.to_dict(),
+            "theme_key": self.theme_key,
             "active_spread": self.active_spread,
             "show_completed_on_page": self.show_completed_on_page,
             "todo_window_geometry": todo_geom,

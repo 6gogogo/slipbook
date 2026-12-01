@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QDialog,
     QFrame,
@@ -12,23 +14,59 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizeGrip,
-    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from .todos import TODO_DONE, TODO_OPEN, TodoEntry
+from .note_disposal import HoldBurnButton
+from .themes import BookTheme, build_drawer_stylesheet, build_todo_window_stylesheet
+from .todos import (
+    TODO_DONE,
+    TODO_OPEN,
+    TodoEntry,
+    completion_day_bucket,
+    format_daily_done_report,
+    format_due_badge,
+    format_todo_timeline,
+)
 
 if TYPE_CHECKING:
     from .sticky_notes import StickyNotes, StickyNoteWindow
 
 
+def populate_due_presets_menu(menu: QMenu, current_due: str, setter) -> None:
+    now = datetime.now()
+    presets = [
+        ("15 分钟后", (now + timedelta(minutes=15)).isoformat(timespec="seconds")),
+        ("30 分钟后", (now + timedelta(minutes=30)).isoformat(timespec="seconds")),
+        ("1 小时后", (now + timedelta(hours=1)).isoformat(timespec="seconds")),
+        (
+            "今天 18:00",
+            now.replace(hour=18, minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+            if now.hour < 18
+            else (now + timedelta(hours=2)).isoformat(timespec="seconds"),
+        ),
+        (
+            "明天 09:30",
+            (now + timedelta(days=1)).replace(hour=9, minute=30, second=0, microsecond=0).isoformat(timespec="seconds"),
+        ),
+    ]
+    for label, iso_val in presets:
+        menu.addAction(label, lambda _=False, v=iso_val: setter(v))
+    if current_due:
+        menu.addSeparator()
+        menu.addAction("清除提醒时间", lambda: setter(""))
+
+
 class TodoRowWidget(QFrame):
     toggled = Signal(object)
+    star_toggled = Signal(object)
+    due_changed = Signal(object, str)
     activated = Signal(object)
 
     def __init__(self, entry: TodoEntry, swatch: str) -> None:
@@ -39,21 +77,25 @@ class TodoRowWidget(QFrame):
 
         row = QHBoxLayout(self)
         row.setContentsMargins(9, 7, 9, 7)
-        row.setSpacing(8)
+        row.setSpacing(7)
 
         self.check_btn = QToolButton()
         self.check_btn.setObjectName("TodoCheckBtn")
         self.check_btn.setText(TODO_DONE if entry.done else TODO_OPEN)
         self.check_btn.setProperty("done", entry.done)
         self.check_btn.setCursor(Qt.PointingHandCursor)
-        self.check_btn.setFixedSize(24, 24)
+        self.check_btn.setFixedSize(22, 22)
         self.check_btn.setToolTip("点击切换完成状态")
         self.check_btn.clicked.connect(lambda: self.toggled.emit(self.entry))
         row.addWidget(self.check_btn, 0, Qt.AlignTop)
 
         body = QVBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(2)
+        body.setSpacing(3)
+
+        top_line = QHBoxLayout()
+        top_line.setContentsMargins(0, 0, 0, 0)
+        top_line.setSpacing(5)
 
         self.text_label = QLabel(entry.content)
         self.text_label.setObjectName("TodoTextDone" if entry.done else "TodoTextOpen")
@@ -63,7 +105,24 @@ class TodoRowWidget(QFrame):
             font = self.text_label.font()
             font.setStrikeOut(True)
             self.text_label.setFont(font)
-        body.addWidget(self.text_label)
+        top_line.addWidget(self.text_label, 1)
+
+        if entry.due_at:
+            due_text, overdue = format_due_badge(entry.due_at, done=entry.done)
+            if due_text:
+                due_lbl = QLabel(due_text)
+                due_lbl.setObjectName("TodoDueBadge")
+                due_lbl.setProperty("overdue", overdue)
+                top_line.addWidget(due_lbl, 0, Qt.AlignTop)
+        body.addLayout(top_line)
+
+        # Timestamp line (加入时间 / 完成时间 / 耗时 / 挂起天数)
+        timeline_str, is_stale = format_todo_timeline(entry.created_at, entry.completed_at)
+        time_lbl = QLabel(timeline_str)
+        time_lbl.setObjectName("TodoTimeInfo")
+        time_lbl.setProperty("stale", is_stale)
+        time_lbl.setTextFormat(Qt.PlainText)
+        body.addWidget(time_lbl)
 
         meta = QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)
@@ -85,13 +144,45 @@ class TodoRowWidget(QFrame):
         body.addLayout(meta)
         row.addLayout(body, 1)
 
+        right_col = QHBoxLayout()
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(2)
+
+        self.star_btn = QToolButton()
+        self.star_btn.setObjectName("TodoStarBtn")
+        self.star_btn.setText("★" if entry.starred else "☆")
+        self.star_btn.setProperty("starred", entry.starred)
+        self.star_btn.setCursor(Qt.PointingHandCursor)
+        self.star_btn.setFixedSize(22, 22)
+        self.star_btn.setToolTip("置顶为今日重点")
+        self.star_btn.clicked.connect(lambda: self.star_toggled.emit(self.entry))
+        right_col.addWidget(self.star_btn)
+
+        self.due_btn = QToolButton()
+        self.due_btn.setObjectName("TodoJumpBtn")
+        self.due_btn.setText("⏰")
+        self.due_btn.setCursor(Qt.PointingHandCursor)
+        self.due_btn.setToolTip("设置定时提醒")
+        self.due_btn.clicked.connect(self._open_due_menu)
+        right_col.addWidget(self.due_btn)
+
         jump_btn = QToolButton()
         jump_btn.setObjectName("TodoJumpBtn")
         jump_btn.setText("定位")
         jump_btn.setCursor(Qt.PointingHandCursor)
         jump_btn.setToolTip("跳转到原便签或对应书页")
         jump_btn.clicked.connect(lambda: self.activated.emit(self.entry))
-        row.addWidget(jump_btn, 0, Qt.AlignVCenter)
+        right_col.addWidget(jump_btn)
+        row.addLayout(right_col)
+
+    def _open_due_menu(self) -> None:
+        menu = QMenu(self)
+        populate_due_presets_menu(
+            menu,
+            self.entry.due_at,
+            lambda val: self.due_changed.emit(self.entry, val),
+        )
+        menu.exec(self.due_btn.mapToGlobal(self.due_btn.rect().bottomLeft()))
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -102,7 +193,7 @@ class TodoRowWidget(QFrame):
 
 
 class TodoBoardWidget(QFrame):
-    """双向同步待办清单看板（既可嵌入便签簿侧栏，也可放进独立桌面待办小窗）."""
+    """双向同步待办清单看板（含加入/完成时间、耗时、置顶、提醒、按日完成分组与日报写入）."""
 
     def __init__(self, notes: StickyNotes, *, compact: bool = False) -> None:
         super().__init__()
@@ -110,44 +201,8 @@ class TodoBoardWidget(QFrame):
         self.compact = compact
         self.status_filter = "open"
         self.scope_filter = "all"
+        self.sort_mode = "smart"
         self.setObjectName("TodoBoard")
-
-        self.setStyleSheet("""
-            QFrame#TodoBoard { background: #fbf5e6; border-left: 1px solid #d7c7a5; }
-            QLineEdit#QuickTodoInput {
-                background: #fffdf8; border: 1px solid #d5c5a3; border-radius: 6px;
-                padding: 6px 9px; color: #2c261c; font: 13px 'Microsoft YaHei UI';
-            }
-            QLineEdit#QuickTodoInput:focus { border-color: #a8823c; background: #ffffff; }
-            QPushButton#TodoPill {
-                background: #efe6d1; border: 1px solid #d6c8a8; border-radius: 11px;
-                padding: 3px 9px; font: 11.5px 'Microsoft YaHei UI'; color: #544730;
-            }
-            QPushButton#TodoPill:checked {
-                background: #38493e; border-color: #38493e; color: #fff7e2; font-weight: 600;
-            }
-            QPushButton#TodoActionBtn {
-                background: #38493e; color: #fff6df; border: 0; border-radius: 6px;
-                padding: 6px 11px; font: 600 12px 'Microsoft YaHei UI';
-            }
-            QPushButton#TodoActionBtn:hover { background: #465b4d; }
-            QFrame#TodoRow {
-                background: #fffdf7; border: 1px solid #e3d6ba; border-radius: 7px;
-            }
-            QFrame#TodoRow:hover { background: #fff8e6; border-color: #c7a96b; }
-            QToolButton#TodoCheckBtn {
-                border: 0; background: transparent; font: 16px 'Segoe UI Symbol'; color: #966927;
-            }
-            QToolButton#TodoCheckBtn[done="true"] { color: #4c7545; }
-            QLabel#TodoTextOpen { color: #2a241b; font: 13px 'Microsoft YaHei UI'; }
-            QLabel#TodoTextDone { color: #877c68; font: 13px 'Microsoft YaHei UI'; }
-            QLabel#TodoMeta { color: #7c6f56; font: 11px 'Microsoft YaHei UI'; }
-            QToolButton#TodoJumpBtn {
-                border: 1px solid #dfd2b5; background: #f8f0dc; border-radius: 4px;
-                padding: 2px 6px; font: 11px 'Microsoft YaHei UI'; color: #58492f;
-            }
-            QToolButton#TodoJumpBtn:hover { background: #eeddb7; border-color: #b79654; }}
-        """)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
@@ -156,19 +211,15 @@ class TodoBoardWidget(QFrame):
         if not compact:
             top = QHBoxLayout()
             title = QLabel("待办清单")
-            title.setStyleSheet("font: 700 15px 'Microsoft YaHei UI'; color: #2d261a;")
+            title.setObjectName("DrawerHeading")
             top.addWidget(title)
             self.summary_label = QLabel()
-            self.summary_label.setStyleSheet("font: 11.5px 'Microsoft YaHei UI'; color: #75674c;")
+            self.summary_label.setObjectName("DrawerSub")
             top.addWidget(self.summary_label)
             top.addStretch()
             pop_btn = QPushButton("弹出桌面小窗")
+            pop_btn.setObjectName("DrawerMiniBtn")
             pop_btn.setCursor(Qt.PointingHandCursor)
-            pop_btn.setStyleSheet(
-                "QPushButton { background: #f4ebd6; border: 1px solid #cbb992; border-radius: 5px; "
-                "padding: 3px 8px; font: 11.5px 'Microsoft YaHei UI'; color: #463a25; }"
-                "QPushButton:hover { background: #eadbc0; }"
-            )
             pop_btn.clicked.connect(self.notes.open_todo_window)
             top.addWidget(pop_btn)
             root.addLayout(top)
@@ -180,7 +231,7 @@ class TodoBoardWidget(QFrame):
         quick_row.setSpacing(6)
         self.quick_input = QLineEdit()
         self.quick_input.setObjectName("QuickTodoInput")
-        self.quick_input.setPlaceholderText("＋ 输入新待办，回车添加…")
+        self.quick_input.setPlaceholderText("＋ 输入新待办，回车记录加入时间…")
         self.quick_input.returnPressed.connect(self._submit_quick_todo)
         quick_row.addWidget(self.quick_input, 1)
         add_btn = QPushButton("添加")
@@ -207,13 +258,44 @@ class TodoBoardWidget(QFrame):
             filter_row.addWidget(btn)
 
         filter_row.addStretch()
-        self.scope_btn = QPushButton("范围：全本")
+        self.sort_btn = QPushButton("排序：重点")
+        self.sort_btn.setObjectName("TodoPill")
+        self.sort_btn.setCursor(Qt.PointingHandCursor)
+        self.sort_btn.setToolTip("切换排序：重点优先 / 最新加入 / 挂起最久 / 最近完成")
+        self.sort_btn.clicked.connect(self._cycle_sort)
+        filter_row.addWidget(self.sort_btn)
+
+        self.scope_btn = QPushButton("全本")
         self.scope_btn.setObjectName("TodoPill")
         self.scope_btn.setCursor(Qt.PointingHandCursor)
-        self.scope_btn.setToolTip("点击切换：全本 / 仅当前页 / 仅桌面便签")
+        self.scope_btn.setToolTip("切换范围：全本 / 当前页 / 桌面签")
         self.scope_btn.clicked.connect(self._cycle_scope)
         filter_row.addWidget(self.scope_btn)
         root.addLayout(filter_row)
+
+        # Daily Done Review Bar
+        self.review_bar = QFrame()
+        review_layout = QHBoxLayout(self.review_bar)
+        review_layout.setContentsMargins(0, 0, 0, 0)
+        review_layout.setSpacing(6)
+        self.review_status = QLabel()
+        self.review_status.setObjectName("DrawerSub")
+        review_layout.addWidget(self.review_status, 1)
+
+        write_diary_btn = QPushButton("写入今日书页日记")
+        write_diary_btn.setObjectName("DrawerMiniBtn")
+        write_diary_btn.setCursor(Qt.PointingHandCursor)
+        write_diary_btn.setToolTip("将今天已完成的事项与耗时一键归档进当前书页日记")
+        write_diary_btn.clicked.connect(self._write_done_to_diary)
+        review_layout.addWidget(write_diary_btn)
+
+        copy_report_btn = QPushButton("复制日报")
+        copy_report_btn.setObjectName("DrawerMiniBtn")
+        copy_report_btn.setCursor(Qt.PointingHandCursor)
+        copy_report_btn.clicked.connect(self._copy_done_report)
+        review_layout.addWidget(copy_report_btn)
+        self.review_bar.hide()
+        root.addWidget(self.review_bar)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -227,8 +309,13 @@ class TodoBoardWidget(QFrame):
         self.scroll.setWidget(self.container)
         root.addWidget(self.scroll, 1)
 
+        self.apply_theme(self.notes.theme)
         self.notes.todos_changed.connect(self.refresh)
+        self.notes.theme_changed.connect(self.apply_theme)
         self.refresh()
+
+    def apply_theme(self, theme: BookTheme) -> None:
+        self.setStyleSheet(build_drawer_stylesheet(theme))
 
     def _submit_quick_todo(self) -> None:
         text = self.quick_input.text().strip()
@@ -243,11 +330,53 @@ class TodoBoardWidget(QFrame):
 
     def _cycle_scope(self) -> None:
         order = ("all", "spread", "desktop")
-        labels = {"all": "范围：全本", "spread": "范围：当前页", "desktop": "范围：桌面签"}
+        labels = {"all": "全本", "spread": "当前页", "desktop": "桌面签"}
         idx = (order.index(self.scope_filter) + 1) % len(order)
         self.scope_filter = order[idx]
         self.scope_btn.setText(labels[self.scope_filter])
         self.refresh()
+
+    def _cycle_sort(self) -> None:
+        order = ("smart", "newest", "oldest", "done_recent")
+        labels = {
+            "smart": "排序：重点",
+            "newest": "排序：最新加入",
+            "oldest": "排序：挂起最久",
+            "done_recent": "排序：最近完成",
+        }
+        idx = (order.index(self.sort_mode) + 1) % len(order)
+        self.sort_mode = order[idx]
+        self.sort_btn.setText(labels[self.sort_mode])
+        self.refresh()
+
+    def _sort_items(self, items: list[TodoEntry], *, for_done: bool = False) -> list[TodoEntry]:
+        if for_done or self.sort_mode == "done_recent":
+            return sorted(items, key=lambda e: (e.completed_at or "", e.created_at or ""), reverse=True)
+        if self.sort_mode == "newest":
+            return sorted(items, key=lambda e: e.created_at or "", reverse=True)
+        if self.sort_mode == "oldest":
+            return sorted(items, key=lambda e: e.created_at or "9999")
+        # smart: starred first, then has due_at (earliest first), then newest created
+        return sorted(
+            items,
+            key=lambda e: (
+                0 if e.starred else 1,
+                0 if e.due_at else 1,
+                e.due_at or "9999",
+            ),
+        )
+
+    def _write_done_to_diary(self) -> None:
+        ok = self.notes.write_today_done_to_diary()
+        self.review_status.setText("✓ 已写入今日书页日记" if ok else "今天暂无完成项")
+        QTimer.singleShot(2000, self, self.refresh)
+
+    def _copy_done_report(self) -> None:
+        report = format_daily_done_report(self.notes.collect_all_todos())
+        if report:
+            QApplication.clipboard().setText(report)
+            self.review_status.setText("✓ 已复制日报到剪贴板")
+            QTimer.singleShot(2000, self, self.refresh)
 
     def refresh(self) -> None:
         all_items = self.notes.collect_all_todos()
@@ -258,12 +387,26 @@ class TodoBoardWidget(QFrame):
         else:
             scoped = all_items
 
-        open_items = [item for item in scoped if not item.done]
-        done_items = [item for item in scoped if item.done]
+        open_items = self._sort_items([item for item in scoped if not item.done], for_done=False)
+        done_items = self._sort_items([item for item in scoped if item.done], for_done=True)
         self.status_buttons["open"].setText(f"未完成 {len(open_items)}")
         self.status_buttons["all"].setText(f"全部 {len(scoped)}")
         self.status_buttons["done"].setText(f"已完成 {len(done_items)}")
-        self.summary_label.setText(f"剩余 {len(open_items)} 项")
+        self.summary_label.setText(f"待办 {len(open_items)} · 已完 {len(done_items)}")
+
+        today_report = format_daily_done_report(all_items)
+        show_review = bool(today_report) and self.status_filter in ("done", "all")
+        self.review_bar.setVisible(show_review)
+        if show_review:
+            today_cnt = sum(
+                1 for e in all_items if e.done and completion_day_bucket(e.completed_at) == "今天完成"
+            )
+            self.review_status.setText(f"今日已完成 {today_cnt} 项")
+
+        while self.list_layout.count():
+            child = self.list_layout.takeAt(0)
+            if widget := child.widget():
+                widget.deleteLater()
 
         if self.status_filter == "open":
             shown = open_items
@@ -272,38 +415,51 @@ class TodoBoardWidget(QFrame):
         else:
             shown = open_items + done_items
 
-        while self.list_layout.count():
-            child = self.list_layout.takeAt(0)
-            if widget := child.widget():
-                widget.deleteLater()
-
         if not shown:
             empty = QLabel(
-                "当前没有待办事项\n\n可在上方直接添加，或在任意便签 / 书页日记里\n输入 [] 加空格创建待办勾选行。"
+                "还没有待办事项\n\n在上方输入回车即可记录加入时间，或在任意便签 / 书页里\n输入 [] 加空格创建待办项。"
                 if not scoped
-                else ("没有未完成的待办，全部搞定了！" if self.status_filter == "open" else "还没有已完成的待办。")
+                else ("没有未完成的待办，干得漂亮！" if self.status_filter == "open" else "还没有已完成的待办。")
             )
             empty.setAlignment(Qt.AlignCenter)
             empty.setWordWrap(True)
-            empty.setStyleSheet("color: #85775d; font: 12.5px 'Microsoft YaHei UI'; padding: 28px 10px;")
+            empty.setObjectName("DrawerSub")
+            empty.setStyleSheet("padding: 28px 10px;")
             self.list_layout.addWidget(empty)
             self.list_layout.addStretch()
             return
 
-        for item in shown:
-            swatch = self.notes.color_swatch(item.color)
-            row = TodoRowWidget(item, swatch)
-            row.toggled.connect(self.notes.toggle_todo_entry)
-            row.activated.connect(self._jump_to_entry)
-            self.list_layout.addWidget(row)
+        if self.status_filter == "done":
+            current_bucket = ""
+            for item in done_items:
+                bucket = completion_day_bucket(item.completed_at)
+                if bucket != current_bucket:
+                    current_bucket = bucket
+                    hdr = QLabel(f"── {bucket} ──")
+                    hdr.setObjectName("DoneDateHeader")
+                    self.list_layout.addWidget(hdr)
+                self._append_row(item)
+        else:
+            for item in shown:
+                self._append_row(item)
+
         self.list_layout.addStretch()
+
+    def _append_row(self, item: TodoEntry) -> None:
+        swatch = self.notes.color_swatch(item.color)
+        row = TodoRowWidget(item, swatch)
+        row.toggled.connect(self.notes.toggle_todo_entry)
+        row.star_toggled.connect(self.notes.toggle_todo_star)
+        row.due_changed.connect(self.notes.set_todo_due)
+        row.activated.connect(self._jump_to_entry)
+        self.list_layout.addWidget(row)
 
     def _jump_to_entry(self, entry: TodoEntry) -> None:
         self.notes.jump_to_todo(entry, prefer_desktop=self.compact)
 
 
 class TodoFloatingWindow(QWidget):
-    """可常驻贴在桌面上的独立待办清单小窗."""
+    """可常驻贴在桌面上的独立高颜值待办清单小窗."""
 
     def __init__(self, notes: StickyNotes) -> None:
         window_type = Qt.Tool if notes.tray else Qt.Window
@@ -313,31 +469,9 @@ class TodoFloatingWindow(QWidget):
         self._drag_geom = QRect()
         self.setObjectName("TodoFloatingWindow")
         self.setWindowTitle("待办清单 · Slipbook")
-        self.setMinimumSize(280, 260)
-        self.resize(336, 440)
+        self.setMinimumSize(300, 280)
+        self.resize(368, 480)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-
-        self.setStyleSheet("""
-            QWidget#TodoFloatingWindow {
-                background: #fbf5e6; border: 1px solid #bda982;
-            }
-            QFrame#TodoFloatHeader {
-                background: #334339; border-bottom: 1px solid #26332b;
-            }
-            QLabel#TodoFloatTitle {
-                color: #fff6df; font: 700 13px 'Microsoft YaHei UI';
-            }
-            QLabel#TodoFloatCount {
-                background: rgba(255, 244, 214, 34); color: #ffeec7;
-                border-radius: 8px; padding: 1px 7px; font: 600 11px 'Microsoft YaHei UI';
-            }
-            QToolButton#TodoHeaderBtn {
-                background: transparent; border: 0; border-radius: 4px; color: #f5ead0;
-                font: 12px 'Microsoft YaHei UI';
-            }
-            QToolButton#TodoHeaderBtn:hover { background: rgba(255, 255, 255, 28); }
-            QToolButton#TodoHeaderBtn:checked { background: rgba(235, 198, 112, 65); color: #fff9e8; }
-        """)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
@@ -345,11 +479,11 @@ class TodoFloatingWindow(QWidget):
 
         self.header = QFrame()
         self.header.setObjectName("TodoFloatHeader")
-        self.header.setFixedHeight(36)
+        self.header.setFixedHeight(38)
         self.header.setCursor(Qt.SizeAllCursor)
         bar = QHBoxLayout(self.header)
-        bar.setContentsMargins(10, 0, 6, 0)
-        bar.setSpacing(5)
+        bar.setContentsMargins(12, 0, 7, 0)
+        bar.setSpacing(6)
 
         title = QLabel("☑ 待办清单")
         title.setObjectName("TodoFloatTitle")
@@ -364,7 +498,7 @@ class TodoFloatingWindow(QWidget):
 
         book_btn = QToolButton()
         book_btn.setObjectName("TodoHeaderBtn")
-        book_btn.setText("便签簿")
+        book_btn.setText("📖 便签簿")
         book_btn.setCursor(Qt.PointingHandCursor)
         book_btn.setToolTip("打开双页便签簿")
         book_btn.setFixedHeight(26)
@@ -394,22 +528,26 @@ class TodoFloatingWindow(QWidget):
         layout.addWidget(self.header)
 
         self.board = TodoBoardWidget(notes, compact=True)
-        self.board.setStyleSheet(self.board.styleSheet() + "QFrame#TodoBoard { border-left: 0; }")
         layout.addWidget(self.board, 1)
 
         footer = QHBoxLayout()
-        footer.setContentsMargins(10, 0, 2, 2)
-        hint = QLabel("直接勾选将同步回原便签或日记")
-        hint.setStyleSheet("color: #8b7c61; font: 11px 'Microsoft YaHei UI';")
-        footer.addWidget(hint, 1)
+        footer.setContentsMargins(12, 2, 3, 3)
+        self.footer_hint = QLabel("自动记录加入与完成时间 · 点击定位回原处")
+        self.footer_hint.setObjectName("DrawerSub")
+        footer.addWidget(self.footer_hint, 1)
         grip = QSizeGrip(self)
         grip.setFixedSize(14, 14)
         footer.addWidget(grip)
         layout.addLayout(footer)
 
         self.header.installEventFilter(self)
+        self.apply_theme(self.notes.theme)
         self.notes.todos_changed.connect(self._update_count)
+        self.notes.theme_changed.connect(self.apply_theme)
         self._update_count()
+
+    def apply_theme(self, theme: BookTheme) -> None:
+        self.setStyleSheet(build_todo_window_stylesheet(theme) + build_drawer_stylesheet(theme))
 
     def _update_count(self) -> None:
         pending = sum(1 for item in self.notes.collect_all_todos() if not item.done)
@@ -455,30 +593,13 @@ class TodoFloatingWindow(QWidget):
 
 
 class CollectionDrawerWidget(QFrame):
-    """全局「归档盒」与「纸篓」侧栏（跨所有页码集中管理，不再散落在不同页）."""
+    """全局「归档盒」与「纸篓」侧栏（支持无弹窗长按烧毁）."""
 
     def __init__(self, notes: StickyNotes, *, trash_mode: bool) -> None:
         super().__init__()
         self.notes = notes
         self.trash_mode = trash_mode
         self.setObjectName("CollectionDrawer")
-        self.setStyleSheet("""
-            QFrame#CollectionDrawer { background: #fbf5e6; border-left: 1px solid #d7c7a5; }
-            QFrame#DrawerCard {
-                background: #fffdf8; border: 1px solid #e1d4b7; border-radius: 7px;
-            }
-            QFrame#DrawerCard:hover { border-color: #bfa065; background: #fff9ea; }
-            QPushButton#DrawerMiniBtn {
-                background: #f5ecda; border: 1px solid #d7c7a6; border-radius: 5px;
-                padding: 3px 8px; font: 11.5px 'Microsoft YaHei UI'; color: #4a3d27;
-            }
-            QPushButton#DrawerMiniBtn:hover { background: #eadbc0; border-color: #b49453; }
-            QPushButton#DrawerDangerBtn {
-                background: #fbeae6; border: 1px solid #e2b8ae; border-radius: 5px;
-                padding: 3px 8px; font: 11.5px 'Microsoft YaHei UI'; color: #8c3428;
-            }
-            QPushButton#DrawerDangerBtn:hover { background: #f6d5cd; }
-        """)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
@@ -486,17 +607,16 @@ class CollectionDrawerWidget(QFrame):
 
         top = QHBoxLayout()
         heading = QLabel("纸篓" if trash_mode else "归档盒")
-        heading.setStyleSheet("font: 700 15px 'Microsoft YaHei UI'; color: #2d261a;")
+        heading.setObjectName("DrawerHeading")
         top.addWidget(heading)
         self.count_label = QLabel()
-        self.count_label.setStyleSheet("font: 11.5px 'Microsoft YaHei UI'; color: #786a50;")
+        self.count_label.setObjectName("DrawerSub")
         top.addWidget(self.count_label)
         top.addStretch()
         if trash_mode:
-            self.empty_trash_btn = QPushButton("清空纸篓")
+            self.empty_trash_btn = HoldBurnButton("🔥 按住清空", self)
             self.empty_trash_btn.setObjectName("DrawerDangerBtn")
-            self.empty_trash_btn.setCursor(Qt.PointingHandCursor)
-            self.empty_trash_btn.clicked.connect(self.notes.empty_trash)
+            self.empty_trash_btn.burned.connect(self.notes.empty_trash_now)
             top.addWidget(self.empty_trash_btn)
         root.addLayout(top)
 
@@ -506,7 +626,7 @@ class CollectionDrawerWidget(QFrame):
             else "暂时收起的便签统一存放在此，随时可放回原书页或桌面。"
         )
         subtitle.setWordWrap(True)
-        subtitle.setStyleSheet("color: #7c6f56; font: 11.5px 'Microsoft YaHei UI';")
+        subtitle.setObjectName("DrawerSub")
         root.addWidget(subtitle)
 
         self.scroll = QScrollArea()
@@ -520,6 +640,12 @@ class CollectionDrawerWidget(QFrame):
         self.list_layout.setSpacing(7)
         self.scroll.setWidget(self.container)
         root.addWidget(self.scroll, 1)
+
+        self.apply_theme(self.notes.theme)
+        self.notes.theme_changed.connect(self.apply_theme)
+
+    def apply_theme(self, theme: BookTheme) -> None:
+        self.setStyleSheet(build_drawer_stylesheet(theme))
 
     def refresh(self) -> None:
         if self.trash_mode:
@@ -537,7 +663,8 @@ class CollectionDrawerWidget(QFrame):
         if not items:
             empty = QLabel("纸篓是空的。" if self.trash_mode else "还没有归档的便签。")
             empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet("color: #88795f; font: 12.5px 'Microsoft YaHei UI'; padding: 32px 8px;")
+            empty.setObjectName("DrawerSub")
+            empty.setStyleSheet("padding: 32px 8px;")
             self.list_layout.addWidget(empty)
             self.list_layout.addStretch()
             return
@@ -550,16 +677,16 @@ class CollectionDrawerWidget(QFrame):
             vbox.setSpacing(5)
 
             head = QHBoxLayout()
-            swatch = QLabel("■")
-            swatch.setStyleSheet(f"color: {note.paper_colors[1]}; font-size: 13px;")
+            swatch = QLabel("●")
+            swatch.setStyleSheet(f"color: {note.paper_colors[2]}; font-size: 13px;")
             head.addWidget(swatch)
             title = QLabel(note.display_title())
             title.setTextFormat(Qt.PlainText)
-            title.setStyleSheet("font: 600 12.5px 'Microsoft YaHei UI'; color: #2f281c;")
+            title.setStyleSheet("font-weight: 600; font-size: 12.5px;")
             head.addWidget(title, 1)
             page_no = note.book_spread * 2 + (1 if note.book_page == "left" else 2)
             loc = QLabel(f"原第 {page_no} 页")
-            loc.setStyleSheet("color: #84755b; font: 11px 'Microsoft YaHei UI';")
+            loc.setObjectName("DrawerSub")
             head.addWidget(loc)
             vbox.addLayout(head)
 
@@ -568,7 +695,7 @@ class CollectionDrawerWidget(QFrame):
                 snippet = QLabel(snippet_raw[:90] + ("…" if len(snippet_raw) > 90 else ""))
                 snippet.setWordWrap(True)
                 snippet.setTextFormat(Qt.PlainText)
-                snippet.setStyleSheet("color: #5b513f; font: 12px 'Microsoft YaHei UI';")
+                snippet.setObjectName("DrawerSub")
                 vbox.addWidget(snippet)
 
             actions = QHBoxLayout()
@@ -580,10 +707,9 @@ class CollectionDrawerWidget(QFrame):
                 restore_btn.clicked.connect(lambda _=False, n=note: self.notes.book.restore_note(n))
                 actions.addWidget(restore_btn)
 
-                burn_btn = QPushButton("永久烧毁")
+                burn_btn = HoldBurnButton("🔥 按住烧毁", card)
                 burn_btn.setObjectName("DrawerDangerBtn")
-                burn_btn.setCursor(Qt.PointingHandCursor)
-                burn_btn.clicked.connect(lambda _=False, n=note, c=card: self.notes.delete_note(n, c))
+                burn_btn.burned.connect(lambda n=note, c=card: self.notes.burn_note_now(n, c))
                 actions.addWidget(burn_btn)
             else:
                 back_btn = QPushButton("放回原书页")
@@ -610,30 +736,19 @@ class CollectionDrawerWidget(QFrame):
 
 
 class SearchDrawerWidget(QFrame):
-    """全局搜索与折角标记筛选侧栏（同时检索书页日记正文与全状态便签）."""
+    """全局搜索与折角标记筛选侧栏."""
 
     def __init__(self, notes: StickyNotes) -> None:
         super().__init__()
         self.notes = notes
         self.setObjectName("SearchDrawer")
-        self.setStyleSheet("""
-            QFrame#SearchDrawer { background: #fbf5e6; border-left: 1px solid #d7c7a5; }
-            QPushButton#SearchHit {
-                background: #fffdf8; border: 1px solid #e1d4b7; border-radius: 7px;
-                padding: 8px 10px; text-align: left; font: 12.5px 'Microsoft YaHei UI'; color: #2d261a;
-            }
-            QPushButton#SearchHit:hover { background: #fff7e2; border-color: #c29d52; }
-            QLabel#SearchSection {
-                color: #6b5c42; font: 700 11.5px 'Microsoft YaHei UI'; padding-top: 4px;
-            }
-        """)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(6)
 
         self.header_label = QLabel("搜索结果")
-        self.header_label.setStyleSheet("font: 700 15px 'Microsoft YaHei UI'; color: #2d261a;")
+        self.header_label.setObjectName("DrawerHeading")
         root.addWidget(self.header_label)
 
         self.scroll = QScrollArea()
@@ -647,6 +762,12 @@ class SearchDrawerWidget(QFrame):
         self.list_layout.setSpacing(6)
         self.scroll.setWidget(self.container)
         root.addWidget(self.scroll, 1)
+
+        self.apply_theme(self.notes.theme)
+        self.notes.theme_changed.connect(self.apply_theme)
+
+    def apply_theme(self, theme: BookTheme) -> None:
+        self.setStyleSheet(build_drawer_stylesheet(theme))
 
     def refresh(self, query: str, *, marked_only: bool = False) -> None:
         q = query.strip().casefold()
@@ -683,7 +804,8 @@ class SearchDrawerWidget(QFrame):
             empty = QLabel("没有找到匹配的便签或日记内容。")
             empty.setAlignment(Qt.AlignCenter)
             empty.setWordWrap(True)
-            empty.setStyleSheet("color: #88795f; font: 12.5px 'Microsoft YaHei UI'; padding: 32px 8px;")
+            empty.setObjectName("DrawerSub")
+            empty.setStyleSheet("padding: 32px 8px;")
             self.list_layout.addWidget(empty)
             self.list_layout.addStretch()
             return
@@ -739,14 +861,15 @@ class SpreadThumbnailCard(QFrame):
         self.notes = notes
         self.index = index
         self.is_active = index == notes.active_spread
+        t = notes.theme
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(244, 168)
-        border = "#c59438" if self.is_active else "#cbbba0"
+        border = t.accent if self.is_active else t.card_border
         width = "2px" if self.is_active else "1px"
-        bg = "#fff9ea" if self.is_active else "#f7f0df"
+        bg = t.card_bg
         self.setStyleSheet(
-            f"QFrame {{ background: {bg}; border: {width} solid {border}; border-radius: 8px; }}"
-            "QFrame:hover { border-color: #ab7e2c; background: #fffaf0; }"
+            f"QFrame {{ background: {bg}; border: {width} solid {border}; border-radius: 10px; }}"
+            f"QFrame:hover {{ border-color: {t.accent}; background: {t.card_hover_bg}; }}"
         )
 
         spread = notes.spreads[index]
@@ -770,8 +893,8 @@ class SpreadThumbnailCard(QFrame):
             del_btn.setFixedSize(20, 20)
             del_btn.move(self.width() - 25, 5)
             del_btn.setStyleSheet(
-                "QToolButton { background: rgba(160,60,45,22); color: #8c3428; border: 0; border-radius: 10px; font-weight: bold; }"
-                "QToolButton:hover { background: rgba(160,60,45,55); }"
+                "QToolButton { background: rgba(225,29,72,22); color: #E11D48; border: 0; border-radius: 10px; font-weight: bold; }"
+                "QToolButton:hover { background: rgba(225,29,72,55); }"
             )
             del_btn.clicked.connect(lambda: self.delete_requested.emit(self.index))
 
@@ -784,15 +907,16 @@ class SpreadThumbnailCard(QFrame):
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         super().paintEvent(event)
+        t = self.notes.theme
         spread = self.notes.spreads[self.index]
         meta = self.notes.spread_meta(self.index)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
-            book_rect = QRectF(12, 10, self.width() - 24, 114)
+            book_rect = QRectF(12, 10, self.width() - 24, 112)
             mid_x = book_rect.center().x()
-            painter.setPen(QPen(QColor("#d4c4a4"), 1))
-            painter.setBrush(QColor("#fffcf4"))
-            painter.drawRoundedRect(book_rect, 4, 4)
+            painter.setPen(QPen(QColor(t.page_border), 1))
+            painter.setBrush(QColor(t.page_bg))
+            painter.drawRoundedRect(book_rect, 5, 5)
             painter.drawLine(QPoint(round(mid_x), round(book_rect.top())), QPoint(round(mid_x), round(book_rect.bottom())))
 
             for side_idx, side in enumerate(("left", "right")):
@@ -803,7 +927,7 @@ class SpreadThumbnailCard(QFrame):
                     book_rect.height(),
                 )
                 lines = [ln for ln in spread[side].splitlines() if ln.strip()]
-                painter.setPen(QPen(QColor("#cab998"), 1.2))
+                painter.setPen(QPen(QColor(t.subtle_ink), 1.2))
                 for row in range(min(6, len(lines))):
                     y = half.top() + 16 + row * 12
                     w = min(half.width() - 16, max(18.0, len(lines[row]) * 3.2))
@@ -821,49 +945,52 @@ class SpreadThumbnailCard(QFrame):
                     painter.setBrush(QColor(paper))
                     painter.drawRoundedRect(card_r, 2, 2)
                     if note.marked:
-                        painter.setBrush(QColor("#d89d48"))
+                        painter.setBrush(QColor("#F59E0B"))
                         painter.drawPolygon(
-                            QPolygonF([
-                                QPoint(round(card_r.left()), round(card_r.bottom() - 5)),
-                                QPoint(round(card_r.left() + 5), round(card_r.bottom())),
-                                QPoint(round(card_r.left()), round(card_r.bottom())),
-                            ])
+                            QPolygonF(
+                                [
+                                    QPoint(round(card_r.left()), round(card_r.bottom() - 5)),
+                                    QPoint(round(card_r.left() + 5), round(card_r.bottom())),
+                                    QPoint(round(card_r.left()), round(card_r.bottom())),
+                                ]
+                            )
                         )
 
             font = QFont("Microsoft YaHei UI", 9)
             font.setBold(True)
             painter.setFont(font)
-            painter.setPen(QColor("#332a1d"))
+            painter.setPen(QColor(t.ink))
             p_label = f"第 {self.index * 2 + 1}–{self.index * 2 + 2} 页"
             if self.is_active:
                 p_label += " · 当前"
-            painter.drawText(QRect(12, 128, self.width() - 24, 18), Qt.AlignLeft | Qt.AlignVCenter, p_label)
+            painter.drawText(QRect(12, 126, self.width() - 24, 18), Qt.AlignLeft | Qt.AlignVCenter, p_label)
 
             sub_parts = [h for h in (meta.left_header.strip(), meta.right_header.strip()) if h]
             sub = " / ".join(sub_parts) if sub_parts else f"{len(self.page_notes)} 张便签"
             font_sub = QFont("Microsoft YaHei UI", 8)
             painter.setFont(font_sub)
-            painter.setPen(QColor("#786a50"))
+            painter.setPen(QColor(t.muted_ink))
             elided = painter.fontMetrics().elidedText(sub, Qt.ElideRight, self.width() - 24)
-            painter.drawText(QRect(12, 145, self.width() - 24, 16), Qt.AlignLeft | Qt.AlignVCenter, elided)
+            painter.drawText(QRect(12, 144, self.width() - 24, 16), Qt.AlignLeft | Qt.AlignVCenter, elided)
 
 
 class SpreadOverviewDialog(QDialog):
-    """双页缩略图目录总览（支持跳页、新建今日页、安全删除空白页）."""
+    """双页缩略图目录总览."""
 
     def __init__(self, notes: StickyNotes, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.notes = notes
+        t = notes.theme
         self.setWindowTitle("便签簿目录总览")
-        self.resize(820, 500)
-        self.setStyleSheet("""
-            QDialog { background: #334239; }
-            QLabel#OverviewTitle { color: #fff5dc; font: 700 18px 'Microsoft YaHei UI'; }
-            QPushButton#OverviewBtn {
-                background: #fffdf8; border: 1px solid #d5c7ab; border-radius: 6px;
-                padding: 6px 13px; font: 600 12.5px 'Microsoft YaHei UI'; color: #31291c;
-            }
-            QPushButton#OverviewBtn:hover { background: #f8ecd2; border-color: #b79652; }
+        self.resize(830, 510)
+        self.setStyleSheet(f"""
+            QDialog {{ background: {t.desk_bg}; }}
+            QLabel#OverviewTitle {{ color: {t.ink}; font: 700 18px 'Microsoft YaHei UI'; }}
+            QPushButton#OverviewBtn {{
+                background: {t.pill_bg}; border: 1px solid {t.pill_border}; border-radius: 7px;
+                padding: 6px 13px; font: 600 12.5px 'Microsoft YaHei UI'; color: {t.pill_fg};
+            }}
+            QPushButton#OverviewBtn:hover {{ background: {t.pill_hover_bg}; border-color: {t.accent}; }}
         """)
 
         root = QVBoxLayout(self)

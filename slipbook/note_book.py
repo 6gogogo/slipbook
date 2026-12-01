@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QKeySequence, QLinearGradient, QPainter, QPen, QShortcut
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, Qt, QTimer, QVariantAnimation
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -27,66 +41,137 @@ from .note_drawers import (
 )
 from .note_paper import NoteSheet, PaperNote
 from .note_writing import PageWriting
+from .themes import THEMES, BookTheme, build_book_stylesheet
 
 if TYPE_CHECKING:
     from .sticky_notes import StickyNotes, StickyNoteWindow
 
 
-class BookSpineWidget(QWidget):
-    """书本中缝装订阴影与折痕线."""
+def _swatch_icon(hex_color: str) -> QIcon:
+    pix = QPixmap(16, 16)
+    pix.fill(Qt.transparent)
+    with QPainter(pix) as p:
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(0, 0, 0, 45), 1))
+        p.setBrush(QColor(hex_color))
+        p.drawEllipse(1, 1, 14, 14)
+    return QIcon(pix)
 
-    def __init__(self) -> None:
+
+class BookSpineWidget(QWidget):
+    """书本中缝柔和装订折痕与阴影."""
+
+    def __init__(self, book: NoteBook) -> None:
         super().__init__()
-        self.setFixedWidth(18)
+        self.book = book
+        self.setFixedWidth(16)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
+        t = self.book.notes.theme
         rect = self.rect()
+        outer = QColor(*t.spine_outer_rgba)
+        mid_c = QColor(*t.spine_mid_rgba)
+        clear = QColor(outer.red(), outer.green(), outer.blue(), 0)
         with QPainter(self) as painter:
             grad = QLinearGradient(rect.left(), 0, rect.right(), 0)
-            grad.setColorAt(0.0, QColor(185, 168, 136, 95))
-            grad.setColorAt(0.42, QColor(98, 84, 60, 145))
-            grad.setColorAt(0.5, QColor(68, 57, 39, 185))
-            grad.setColorAt(0.58, QColor(98, 84, 60, 145))
-            grad.setColorAt(1.0, QColor(185, 168, 136, 95))
+            grad.setColorAt(0.0, clear)
+            grad.setColorAt(0.35, outer)
+            grad.setColorAt(0.5, mid_c)
+            grad.setColorAt(0.65, outer)
+            grad.setColorAt(1.0, clear)
             painter.fillRect(rect, grad)
 
-            mid = rect.center().x()
-            painter.setPen(QPen(QColor(255, 248, 232, 80), 1, Qt.DashLine))
-            painter.drawLine(mid, rect.top() + 10, mid, rect.bottom() - 10)
+
+class PageTurnSweepOverlay(QWidget):
+    """轻量丝滑的翻页光影扫过动画层."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._progress = 0.0
+        self._direction = 1
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setDuration(190)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._anim.valueChanged.connect(self._step)
+        self._anim.finished.connect(self.hide)
+        self.hide()
+
+    def trigger(self, direction: int) -> None:
+        p = self.parentWidget()
+        if p is None:
+            return
+        self._direction = 1 if direction >= 0 else -1
+        self.setGeometry(p.rect())
+        self.raise_()
+        self._progress = 0.0
+        self.show()
+        self._anim.stop()
+        self._anim.start()
+
+    def _step(self, val: float) -> None:
+        self._progress = float(val)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        w, h = self.width(), self.height()
+        p = self._progress
+        band_w = max(60.0, w * 0.22)
+        cx = (w * (1.0 - p)) if self._direction > 0 else (w * p)
+        alpha = round(68 * (1.0 - p))
+        with QPainter(self) as painter:
+            grad = QLinearGradient(cx - band_w / 2, 0, cx + band_w / 2, 0)
+            grad.setColorAt(0.0, QColor(15, 23, 42, 0))
+            grad.setColorAt(0.45, QColor(15, 23, 42, alpha))
+            grad.setColorAt(0.6, QColor(255, 255, 255, round(alpha * 1.3)))
+            grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.fillRect(QRect(0, 0, w, h), grad)
 
 
 class BookSpreadFrame(QFrame):
-    """承载左右书页、中缝阴影与外侧动态纸叠厚度的实体书框."""
+    """承载左右书页、中缝阴影、动态纸叠厚度与弥散阴影的书框."""
 
     def __init__(self, book: NoteBook) -> None:
         super().__init__()
         self.book = book
         self.setObjectName("BookSpreadFrame")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(15, 23, 42, 30))
+        self.setGraphicsEffect(shadow)
+        self.sweep_overlay = PageTurnSweepOverlay(self)
+
+    def play_page_turn(self, direction: int) -> None:
+        self.sweep_overlay.trigger(direction)
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         super().paintEvent(event)
+        t = self.book.notes.theme
         total = len(self.book.notes.spreads)
         current = self.book.notes.active_spread
-        left_layers = min(5, current)
-        right_layers = min(5, max(0, total - 1 - current))
+        left_layers = min(4, current)
+        right_layers = min(4, max(0, total - 1 - current))
         inner = self.contentsRect()
 
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             for i in range(left_layers, 0, -1):
-                x = inner.left() - i * 2 - 1
-                shade = QColor("#efe4ca").darker(100 + i * 4)
-                painter.setPen(QPen(QColor("#c8b896"), 1))
+                x = inner.left() - i * 2
+                shade = QColor(t.stack_paper).darker(100 + i * 3)
+                painter.setPen(QPen(QColor(t.stack_border), 1))
                 painter.setBrush(shade)
-                painter.drawRoundedRect(QRect(x, inner.top() + i, 5, inner.height() - i * 2), 2, 2)
+                painter.drawRoundedRect(QRect(x, inner.top() + i + 2, 5, inner.height() - (i + 2) * 2), 2, 2)
 
             for i in range(right_layers, 0, -1):
-                x = inner.right() + i * 2 - 3
-                shade = QColor("#efe4ca").darker(100 + i * 4)
-                painter.setPen(QPen(QColor("#c8b896"), 1))
+                x = inner.right() + i * 2 - 4
+                shade = QColor(t.stack_paper).darker(100 + i * 3)
+                painter.setPen(QPen(QColor(t.stack_border), 1))
                 painter.setBrush(shade)
-                painter.drawRoundedRect(QRect(x, inner.top() + i, 5, inner.height() - i * 2), 2, 2)
+                painter.drawRoundedRect(QRect(x, inner.top() + i + 2, 5, inner.height() - (i + 2) * 2), 2, 2)
 
 
 class NoteBook(QWidget):
@@ -95,8 +180,8 @@ class NoteBook(QWidget):
         self.notes = notes
         self.setWindowTitle("Slipbook · 便签簿")
         self.setObjectName("NoteBook")
-        self.setMinimumSize(700, 420)
-        self.resize(1040, 620)
+        self.setMinimumSize(760, 460)
+        self.resize(1100, 650)
         self.sheets: dict[str, NoteSheet] = {}
         self.page_editors: dict[str, PageWriting] = {}
         self.header_edits: dict[str, QLineEdit] = {}
@@ -105,77 +190,9 @@ class NoteBook(QWidget):
         self.drop_target: NoteSheet | None = None
         self.active_drawer: str | None = None
 
-        self.setStyleSheet("""
-            QWidget#NoteBook { background: #2f3e36; }
-            QWidget { color: #28251f; font: 13.5px 'Microsoft YaHei UI'; }
-            QLabel#BookHeading { color: #fff5dc; font-size: 19px; font-weight: 700; letter-spacing: 0.5px; }
-            QLabel#FolioNumber { color: #9c8c6c; font: 700 12px 'Georgia'; padding: 0 2px; }
-            QLineEdit#PageHeaderEdit {
-                background: transparent; border: 0; border-bottom: 1px solid rgba(186, 168, 132, 90);
-                color: #5a4d36; font: 600 12.5px 'Microsoft YaHei UI'; padding: 2px 4px;
-                placeholder-text-color: #a79879;
-            }
-            QLineEdit#PageHeaderEdit:focus {
-                border-bottom: 1px solid #b58d43; background: rgba(255, 250, 236, 150);
-            }
-            QToolButton#StampTodayBtn {
-                background: transparent; border: 1px solid rgba(186, 168, 132, 95); border-radius: 4px;
-                color: #7d6d50; font: 11px 'Microsoft YaHei UI'; padding: 1px 6px;
-            }
-            QToolButton#StampTodayBtn:hover { background: #f4ead2; color: #4b3e27; border-color: #b89858; }
-            QLabel#DropHint { color: #e8dec5; font-size: 12px; }
-            QLabel#BookSaveError { color: #ffcdc0; font-size: 12px; }
-            QFrame#BookSpreadFrame {
-                background: #24312a; border: 1px solid #1d2822; border-radius: 11px;
-            }
-            QFrame#LeftPage {
-                background: #fffaf0; border: 1px solid #dccdb0;
-                border-right: 0; border-radius: 8px 0px 0px 8px;
-            }
-            QFrame#RightPage {
-                background: #fffaf0; border: 1px solid #dccdb0;
-                border-left: 0; border-radius: 0px 8px 8px 0px;
-            }
-            QFrame#LeftPage[receiving="true"], QFrame#RightPage[receiving="true"] {
-                background: #fff2cc; border-color: #c59a45;
-            }
-            QLineEdit#SearchNotes {
-                padding: 5px 10px; background: #fffdf8; border: 1px solid #cfc1a3; border-radius: 6px;
-                color: #2b251c; font-size: 12.5px;
-            }
-            QLineEdit#SearchNotes:focus { border-color: #cca04b; background: #ffffff; }
-            QPlainTextEdit#PageWriting { background: transparent; border: 0; }
-            QScrollArea#PaperScroll { background: transparent; border: 0; }
-            QWidget#NoteSheet, QWidget#PaperViewport { background: transparent; }
-            QPushButton {
-                background: #fffdf8; border: 1px solid #d4c7ac; border-radius: 6px;
-                padding: 5px 11px; font-size: 12.5px; color: #30291d;
-            }
-            QPushButton:hover, QPushButton:focus { background: #f8eed6; border-color: #b99953; }
-            QPushButton:disabled { background: #dfd7c5; color: #877c64; border-color: #c4baa4; }
-            QPushButton#TopTogglePill {
-                background: rgba(255, 249, 234, 24); border: 1px solid rgba(235, 222, 192, 65);
-                border-radius: 13px; padding: 4px 11px; color: #f2e7cc; font-size: 12px;
-            }
-            QPushButton#TopTogglePill:hover { background: rgba(255, 249, 234, 48); }
-            QPushButton#TopTogglePill:checked {
-                background: #f5e6c3; border-color: #dfb96c; color: #2b2418; font-weight: 600;
-            }
-            QPushButton#PrimaryNewBtn {
-                background: #e9cf90; border: 1px solid #cfa957; border-radius: 6px;
-                padding: 5px 13px; color: #2a2112; font-weight: 700;
-            }
-            QPushButton#PrimaryNewBtn:hover { background: #f1da9f; }
-            QPushButton#PageOverviewBtn {
-                background: rgba(255, 249, 234, 22); border: 1px solid rgba(235, 222, 192, 65);
-                border-radius: 6px; padding: 5px 11px; color: #fff4d9; font-weight: 600;
-            }
-            QPushButton#PageOverviewBtn:hover { background: rgba(255, 249, 234, 48); }
-        """)
-
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 11)
-        root.setSpacing(9)
+        root.setContentsMargins(18, 13, 18, 12)
+        root.setSpacing(10)
 
         # ── Top Toolbar ──
         toolbar = QHBoxLayout()
@@ -184,6 +201,13 @@ class NoteBook(QWidget):
         heading.setObjectName("BookHeading")
         toolbar.addWidget(heading)
         toolbar.addSpacing(4)
+
+        self.theme_btn = QPushButton()
+        self.theme_btn.setObjectName("TopTogglePill")
+        self.theme_btn.setCursor(Qt.PointingHandCursor)
+        self.theme_btn.setToolTip("切换界面与手帐主题配色")
+        self.theme_btn.clicked.connect(self._open_theme_menu)
+        toolbar.addWidget(self.theme_btn)
 
         self.show_completed_btn = QPushButton("显示已完成")
         self.show_completed_btn.setObjectName("TopTogglePill")
@@ -202,6 +226,13 @@ class NoteBook(QWidget):
         self.marked_filter_btn.toggled.connect(self._on_marked_filter_toggled)
         toolbar.addWidget(self.marked_filter_btn)
 
+        self.workflow_btn = QPushButton("⚡ 快捷整理")
+        self.workflow_btn.setObjectName("TopTogglePill")
+        self.workflow_btn.setCursor(Qt.PointingHandCursor)
+        self.workflow_btn.setToolTip("每日开工 / 收工整理与导出动作")
+        self.workflow_btn.clicked.connect(self._open_workflow_menu)
+        toolbar.addWidget(self.workflow_btn)
+
         toolbar.addStretch()
 
         self.search = QLineEdit()
@@ -209,13 +240,13 @@ class NoteBook(QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("搜索便签")
         self.search.setPlaceholderText("搜索便签或全书日记…")
-        self.search.setMinimumWidth(190)
-        self.search.setMaximumWidth(245)
+        self.search.setMinimumWidth(185)
+        self.search.setMaximumWidth(235)
         toolbar.addWidget(self.search, 1)
 
         self.drawer_buttons: dict[str, QPushButton] = {}
         for key, text, tip in (
-            ("todos", "☑ 待办", "展开/收起待办清单总览（支持弹出桌面待办小窗）"),
+            ("todos", "☑ 待办", "展开/收起待办清单（含加入与完成时间、弹出桌面小窗）"),
             ("archive", "归档盒", "查看所有已归档收起的便签"),
             ("trash", "纸篓", "查看所有移入纸篓的便签"),
         ):
@@ -237,18 +268,18 @@ class NoteBook(QWidget):
 
         # ── Main Body: Open Book Spread + Collapsible Right Drawer ──
         body = QHBoxLayout()
-        body.setSpacing(10)
+        body.setSpacing(12)
 
         self.spread_frame = BookSpreadFrame(self)
         spread_outer = QHBoxLayout(self.spread_frame)
-        spread_outer.setContentsMargins(13, 8, 13, 9)
+        spread_outer.setContentsMargins(12, 8, 12, 9)
         spread_outer.setSpacing(0)
 
         for side, label, name in (("left", "左页", "LeftPage"), ("right", "右页", "RightPage")):
             page = QFrame()
             page.setObjectName(name)
             layout = QVBoxLayout(page)
-            layout.setContentsMargins(14, 9, 14, 10)
+            layout.setContentsMargins(15, 10, 15, 10)
             layout.setSpacing(4)
 
             header_bar = QHBoxLayout()
@@ -291,17 +322,15 @@ class NoteBook(QWidget):
             self.pages[sheet] = page
             spread_outer.addWidget(page, 1)
             if side == "left":
-                spread_outer.addWidget(BookSpineWidget())
+                spread_outer.addWidget(BookSpineWidget(self))
 
         self.active_sheet = self.sheets["left"]
         body.addWidget(self.spread_frame, 1)
 
         # Collapsible Drawer Host
         self.drawer_host = QFrame()
-        self.drawer_host.setFixedWidth(316)
-        self.drawer_host.setStyleSheet(
-            "QFrame { border-radius: 8px; border: 1px solid #1e2a23; background: #fbf5e6; }"
-        )
+        self.drawer_host.setObjectName("DrawerHostFrame")
+        self.drawer_host.setFixedWidth(346)
         drawer_vbox = QVBoxLayout(self.drawer_host)
         drawer_vbox.setContentsMargins(0, 0, 0, 0)
         drawer_vbox.setSpacing(0)
@@ -333,6 +362,13 @@ class NoteBook(QWidget):
         self.save_error = QLabel()
         self.save_error.setObjectName("BookSaveError")
         footer.addWidget(self.save_error)
+
+        export_btn = QPushButton("📷 导出手帐图")
+        export_btn.setObjectName("TopTogglePill")
+        export_btn.setCursor(Qt.PointingHandCursor)
+        export_btn.setToolTip("将当前双页手帐（含文字绕排与贴纸）导出为高清 PNG 图片")
+        export_btn.clicked.connect(lambda: self.export_spread_image())
+        footer.addWidget(export_btn)
 
         self.paper_style_btn = QPushButton()
         self.paper_style_btn.setObjectName("TopTogglePill")
@@ -374,6 +410,7 @@ class NoteBook(QWidget):
         footer.addWidget(add_button)
         root.addLayout(footer)
 
+        self.apply_theme(self.notes.theme)
         self._sync_page_headers()
         self._update_hint()
         self._update_page_count()
@@ -381,12 +418,114 @@ class NoteBook(QWidget):
 
         self.search.textChanged.connect(self._search_notes)
         self.notes.todos_changed.connect(self._update_drawer_badges)
+        self.notes.theme_changed.connect(self.apply_theme)
 
         QShortcut(QKeySequence.Find, self, activated=self.search.setFocus)
         QShortcut(QKeySequence.New, self, activated=self._new_note)
         QShortcut(QKeySequence.Close, self, activated=self.close)
         QShortcut(QKeySequence("Ctrl+PgUp"), self, activated=lambda: self._turn_relative(-1))
         QShortcut(QKeySequence("Ctrl+PgDown"), self, activated=lambda: self._turn_relative(1))
+
+    # ── Theme & Menus ──
+    def apply_theme(self, theme: BookTheme) -> None:
+        self.setStyleSheet(build_book_stylesheet(theme))
+        short_name = theme.name.split("·")[0].strip()
+        self.theme_btn.setIcon(_swatch_icon(theme.swatch))
+        self.theme_btn.setText(f"主题 · {short_name}")
+        for sheet in self.sheets.values():
+            sheet.writing.apply_theme(theme)
+        self.spread_frame.update()
+
+    def _open_theme_menu(self) -> None:
+        menu = QMenu(self)
+        for key, theme in THEMES.items():
+            act = menu.addAction(_swatch_icon(theme.swatch), theme.name)
+            act.setCheckable(True)
+            act.setChecked(self.notes.theme_key == key)
+            act.triggered.connect(lambda _=False, k=key: self.notes.set_theme(k))
+        menu.exec(self.theme_btn.mapToGlobal(self.theme_btn.rect().bottomLeft()))
+
+    def _open_workflow_menu(self) -> None:
+        menu = QMenu(self)
+        menu.addAction("☀ 开工：把本页折角便签全部贴到桌面", self.deploy_marked_to_desktop)
+        menu.addAction("🌙 收工：把桌面所有便签一键收回书页", self.recall_all_desktop_notes)
+        menu.addSeparator()
+        menu.addAction("📝 复盘：将今日已完成待办写入当前书页日记", self._write_today_done_action)
+        menu.addAction("📅 新建今日日期书页", self.add_today_spread)
+        menu.addSeparator()
+        menu.addAction("☑ 弹出独立桌面待办小窗", self.notes.open_todo_window)
+        menu.addAction("📷 导出当前双页为高清 PNG…", lambda: self.export_spread_image())
+        menu.exec(self.workflow_btn.mapToGlobal(self.workflow_btn.rect().bottomLeft()))
+
+    def deploy_marked_to_desktop(self) -> int:
+        cnt = 0
+        for w in self.notes.windows:
+            if not w.trashed and not w.archived and w.book_spread == self.notes.active_spread and w.marked:
+                self.notes.reveal(w)
+                cnt += 1
+        self.refresh()
+        self.hint.setText(f"已将本页 {cnt} 张折角重点便签贴到桌面" if cnt else "本页暂无折了左下角标记的便签")
+        return cnt
+
+    def recall_all_desktop_notes(self) -> int:
+        cnt = 0
+        for w in self.notes.windows:
+            if w.isVisible() and not w.trashed:
+                self.notes.stow(w)
+                cnt += 1
+        self.refresh()
+        self.hint.setText(f"已将 {cnt} 张桌面便签全部收回书页" if cnt else "当前桌面上没有打开的便签")
+        return cnt
+
+    def _write_today_done_action(self) -> None:
+        ok = self.notes.write_today_done_to_diary()
+        self.hint.setText("✓ 已将今日完成事项归档进书页日记" if ok else "今天还没有已勾选完成的待办事项")
+
+    def export_spread_image(self, target_path: Path | None = None) -> bool:
+        if target_path is None:
+            default_name = f"Slipbook_第{self.notes.active_spread * 2 + 1}-{self.notes.active_spread * 2 + 2}页_{datetime.now().strftime('%Y%m%d_%H%M')}.png"
+            selected, _ = QFileDialog.getSaveFileName(
+                self,
+                "导出双页手帐高清图",
+                str(Path.home() / "Desktop" / default_name),
+                "PNG 图片 (*.png)",
+            )
+            if not selected:
+                return False
+            target_path = Path(selected)
+
+        scale = 2.0
+        size = self.spread_frame.size()
+        image = QImage(
+            max(1, round(size.width() * scale)),
+            max(1, round(size.height() * scale)),
+            QImage.Format_ARGB32_Premultiplied,
+        )
+        image.setDevicePixelRatio(scale)
+        image.fill(QColor(self.notes.theme.desk_bg))
+        with QPainter(image) as painter:
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            self.spread_frame.render(painter, QPoint())
+
+        ok = image.save(str(target_path), "PNG")
+        self.hint.setText(f"✓ 已导出高清手帐图：{target_path.name}" if ok else "导出图片失败")
+        return ok
+
+    def trash_button_global_center(self) -> QPoint | None:
+        btn = self.drawer_buttons.get("trash")
+        if btn is not None and self.isVisible() and not self.isMinimized():
+            return btn.mapToGlobal(btn.rect().center())
+        return None
+
+    def pulse_trash_button(self) -> None:
+        btn = self.drawer_buttons.get("trash")
+        if btn is None:
+            return
+        self._update_drawer_badges()
+        orig = btn.styleSheet()
+        btn.setStyleSheet("background: #E11D48; color: #FFFFFF; border-radius: 14px; padding: 4px 11px; font-weight: 700;")
+        QTimer.singleShot(280, btn, lambda: btn.setStyleSheet(orig))
 
     # ── Drawers & Filters ──
     def toggle_drawer(self, name: str | None) -> None:
@@ -507,10 +646,7 @@ class NoteBook(QWidget):
             matches = [
                 note
                 for note in notes
-                if (
-                    self._matches(note, query)
-                    and (not marked_only or note.marked)
-                )
+                if (self._matches(note, query) and (not marked_only or note.marked))
                 or (note in sheet.cards and sheet.cards[note].is_interacting())
             ]
             sheet.refresh(notes, matches)
@@ -595,9 +731,17 @@ class NoteBook(QWidget):
     def turn_to_spread(self, index: int) -> None:
         self._turn_to(index)
 
+    def flip_spread_during_drag(self, step: int, dragged_note: StickyNoteWindow) -> None:
+        target_idx = self.notes.active_spread + step
+        if not (0 <= target_idx < len(self.notes.spreads)):
+            return
+        dragged_note.book_spread = target_idx
+        self._turn_to(target_idx)
+
     def _turn_to(self, index: int) -> None:
         if index == self.notes.active_spread or not 0 <= index < len(self.notes.spreads):
             return
+        direction = 1 if index > self.notes.active_spread else -1
         if any(sheet.writing.hasFocus() for sheet in self.sheets.values()):
             QApplication.inputMethod().commit()
         self.highlight_sheet(None)
@@ -606,6 +750,8 @@ class NoteBook(QWidget):
             sheet.show_spread(index)
         self._reset_scrollbars()
         self.refresh()
+        if self.isVisible():
+            self.spread_frame.play_page_turn(direction)
         self.notes.save_timer.start()
 
     def reload_spreads(self) -> None:
@@ -670,7 +816,7 @@ class NoteBook(QWidget):
         if card is not None:
             sheet.ensureWidgetVisible(card, 18, 18)
             card.flash()
-            if line_index is not None:
+            if line_index is not None and not window.polaroid_mode:
                 card.editor.flash_line(line_index)
 
     def jump_to_diary(self, spread_idx: int, side: str, line_index: int) -> None:
@@ -745,9 +891,9 @@ class NoteBook(QWidget):
         if self.drop_target:
             hint = f"松开即可贴到{self.drop_target.label}"
         elif self.search.text().strip() and not any(sheet.cards for sheet in self.sheets.values()):
-            hint = "当前页无匹配卡片 · 可在右侧查看全书日记与跨页搜索结果"
+            hint = "当前页无匹配卡片 · 右侧可查看全书日记与跨页搜索结果"
         else:
-            hint = "直接点击书页写日记 · 输入 [] 空格建待办 · 抓左上把手拖便签"
+            hint = "点击书页写日记 · 输入 [] 空格建待办 · 拖入图片自动变拍立得贴纸"
         self.hint.setText(hint)
 
     def offer_drop(self, point: QPoint) -> None:
@@ -785,6 +931,7 @@ class NoteBook(QWidget):
     def take_out(self, window: StickyNoteWindow, point: QPoint | None = None) -> None:
         if window.archived and not self.notes.set_archived(window, False):
             return
+        window.docked_edge = ""
         if point is not None:
             window.move(point - QPoint(18, 16))
         self.notes.reveal(window)
