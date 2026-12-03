@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .comments import CommentThread, format_comment_time
 from .note_disposal import HoldBurnButton
 from .themes import BookTheme, build_drawer_stylesheet, build_todo_window_stylesheet
 from .todos import (
@@ -67,11 +68,13 @@ class TodoRowWidget(QFrame):
     toggled = Signal(object)
     star_toggled = Signal(object)
     due_changed = Signal(object, str)
+    comment_clicked = Signal(object, QPoint)
     activated = Signal(object)
 
-    def __init__(self, entry: TodoEntry, swatch: str) -> None:
+    def __init__(self, entry: TodoEntry, swatch: str, comment_thread: CommentThread | None = None) -> None:
         super().__init__()
         self.entry = entry
+        self.comment_thread = comment_thread
         self.setObjectName("TodoRow")
         self.setCursor(Qt.PointingHandCursor)
 
@@ -124,6 +127,20 @@ class TodoRowWidget(QFrame):
         time_lbl.setTextFormat(Qt.PlainText)
         body.addWidget(time_lbl)
 
+        # Latest progress update / comment inline preview
+        if comment_thread is not None and comment_thread.latest_item is not None:
+            latest = comment_thread.latest_item
+            t_short = format_comment_time(latest.created_at)
+            extra = f"（共 {len(comment_thread.items)} 条）" if len(comment_thread.items) > 1 else ""
+            preview_txt = latest.text.replace("\n", " ")
+            if len(preview_txt) > 54:
+                preview_txt = preview_txt[:54] + "…"
+            c_lbl = QLabel(f"↳ {t_short}：{preview_txt}{extra}")
+            c_lbl.setObjectName("TodoCommentPreview")
+            c_lbl.setWordWrap(True)
+            c_lbl.setTextFormat(Qt.PlainText)
+            body.addWidget(c_lbl)
+
         meta = QHBoxLayout()
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(5)
@@ -157,6 +174,21 @@ class TodoRowWidget(QFrame):
         self.star_btn.setToolTip("置顶为今日重点")
         self.star_btn.clicked.connect(lambda: self.star_toggled.emit(self.entry))
         right_col.addWidget(self.star_btn)
+
+        c_count = len(comment_thread.items) if comment_thread is not None else 0
+        self.comment_btn = QToolButton()
+        self.comment_btn.setObjectName("TodoCommentBtn")
+        self.comment_btn.setText(f"💬{c_count}" if c_count > 0 else "💬")
+        self.comment_btn.setProperty("hasComments", c_count > 0)
+        self.comment_btn.setCursor(Qt.PointingHandCursor)
+        self.comment_btn.setToolTip("记录或查看该待办的跟进进展 / 评论")
+        self.comment_btn.clicked.connect(
+            lambda: self.comment_clicked.emit(
+                self.entry,
+                self.comment_btn.mapToGlobal(self.comment_btn.rect().bottomLeft()),
+            )
+        )
+        right_col.addWidget(self.comment_btn)
 
         self.due_btn = QToolButton()
         self.due_btn.setObjectName("TodoJumpBtn")
@@ -311,6 +343,7 @@ class TodoBoardWidget(QFrame):
 
         self.apply_theme(self.notes.theme)
         self.notes.todos_changed.connect(self.refresh)
+        self.notes.comments_changed.connect(self.refresh)
         self.notes.theme_changed.connect(self.apply_theme)
         self.refresh()
 
@@ -372,7 +405,10 @@ class TodoBoardWidget(QFrame):
         QTimer.singleShot(2000, self, self.refresh)
 
     def _copy_done_report(self) -> None:
-        report = format_daily_done_report(self.notes.collect_all_todos())
+        report = format_daily_done_report(
+            self.notes.collect_all_todos(),
+            latest_comment_for=self.notes.latest_todo_comment_text,
+        )
         if report:
             QApplication.clipboard().setText(report)
             self.review_status.setText("✓ 已复制日报到剪贴板")
@@ -447,10 +483,14 @@ class TodoBoardWidget(QFrame):
 
     def _append_row(self, item: TodoEntry) -> None:
         swatch = self.notes.color_swatch(item.color)
-        row = TodoRowWidget(item, swatch)
+        c_thread = self.notes.comments.for_todo(item.ledger_key)
+        row = TodoRowWidget(item, swatch, comment_thread=c_thread)
         row.toggled.connect(self.notes.toggle_todo_entry)
         row.star_toggled.connect(self.notes.toggle_todo_star)
         row.due_changed.connect(self.notes.set_todo_due)
+        row.comment_clicked.connect(
+            lambda ent, pt: self.notes.open_todo_comment_popup(ent, pt, parent=self)
+        )
         row.activated.connect(self._jump_to_entry)
         self.list_layout.addWidget(row)
 
@@ -800,8 +840,20 @@ class SearchDrawerWidget(QFrame):
                             diary_hits.append((spread_idx, side, line_idx, line.strip()))
                             break
 
-        if not note_hits and not diary_hits:
-            empty = QLabel("没有找到匹配的便签或日记内容。")
+        comment_hits: list[tuple[CommentThread, str]] = []
+        if q and not marked_only:
+            for th in self.notes.comments.threads:
+                matched_txt = next(
+                    (it.text for it in reversed(th.items) if q in it.text.casefold()),
+                    "",
+                )
+                if not matched_txt and th.quote and q in th.quote.casefold() and th.latest_item:
+                    matched_txt = th.latest_item.text
+                if matched_txt:
+                    comment_hits.append((th, matched_txt))
+
+        if not note_hits and not diary_hits and not comment_hits:
+            empty = QLabel("没有找到匹配的便签、日记或批注内容。")
             empty.setAlignment(Qt.AlignCenter)
             empty.setWordWrap(True)
             empty.setObjectName("DrawerSub")
@@ -809,6 +861,19 @@ class SearchDrawerWidget(QFrame):
             self.list_layout.addWidget(empty)
             self.list_layout.addStretch()
             return
+
+        if comment_hits:
+            sec = QLabel(f"💬 进展与批注命中（{len(comment_hits)}）")
+            sec.setObjectName("SearchSection")
+            self.list_layout.addWidget(sec)
+            for th, txt in comment_hits:
+                desc = self.notes.describe_comment_target(th)
+                snip = txt.replace("\n", " ")[:54] + ("…" if len(txt) > 54 else "")
+                btn = QPushButton(f"{desc}\n💬 {snip}")
+                btn.setObjectName("SearchHit")
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, thread=th: self.notes.jump_to_comment_thread(thread))
+                self.list_layout.addWidget(btn)
 
         if diary_hits:
             sec = QLabel(f"📖 书页日记命中（{len(diary_hits)}）")

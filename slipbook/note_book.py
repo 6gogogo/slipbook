@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .comment_ui import ActivityDrawerWidget
 from .models import PAPER_STYLES, today_stamp
 from .note_drawers import (
     CollectionDrawerWidget,
@@ -246,7 +247,8 @@ class NoteBook(QWidget):
 
         self.drawer_buttons: dict[str, QPushButton] = {}
         for key, text, tip in (
-            ("todos", "☑ 待办", "展开/收起待办清单（含加入与完成时间、弹出桌面小窗）"),
+            ("todos", "☑ 待办", "展开/收起待办清单（含加入与完成时间、进展评论、弹出桌面小窗）"),
+            ("activity", "💬 动态", "查看全书所有待办进展、便签补充与正文批注记录"),
             ("archive", "归档盒", "查看所有已归档收起的便签"),
             ("trash", "纸篓", "查看所有移入纸篓的便签"),
         ):
@@ -304,12 +306,23 @@ class NoteBook(QWidget):
             stamp_btn.setToolTip("填入今日日期")
             stamp_btn.clicked.connect(lambda _=False, s=side: self._stamp_today(s))
 
+            page_comment_btn = QToolButton()
+            page_comment_btn.setObjectName("StampTodayBtn")
+            page_comment_btn.setText("💬")
+            page_comment_btn.setCursor(Qt.PointingHandCursor)
+            page_comment_btn.setToolTip(f"查看或添加{label}批注 / 更新")
+            page_comment_btn.clicked.connect(
+                lambda _=False, s=side, b=page_comment_btn: self._open_page_comments(s, b)
+            )
+
             if side == "left":
                 header_bar.addWidget(folio)
                 header_bar.addWidget(header_edit, 1)
+                header_bar.addWidget(page_comment_btn)
                 header_bar.addWidget(stamp_btn)
             else:
                 header_bar.addWidget(stamp_btn)
+                header_bar.addWidget(page_comment_btn)
                 header_bar.addWidget(header_edit, 1)
                 header_bar.addWidget(folio)
 
@@ -336,11 +349,13 @@ class NoteBook(QWidget):
         drawer_vbox.setSpacing(0)
         self.drawer_stack = QStackedWidget()
         self.todo_drawer = TodoBoardWidget(self.notes)
+        self.activity_drawer = ActivityDrawerWidget(self.notes)
         self.archive_drawer = CollectionDrawerWidget(self.notes, trash_mode=False)
         self.trash_drawer = CollectionDrawerWidget(self.notes, trash_mode=True)
         self.search_drawer = SearchDrawerWidget(self.notes)
         self.drawer_pages = {
             "todos": self.todo_drawer,
+            "activity": self.activity_drawer,
             "archive": self.archive_drawer,
             "trash": self.trash_drawer,
             "search": self.search_drawer,
@@ -384,6 +399,13 @@ class NoteBook(QWidget):
         insert_todo_btn.clicked.connect(self._insert_todo_in_focused_editor)
         footer.addWidget(insert_todo_btn)
 
+        comment_sel_btn = QPushButton("💬 批注 / 更新")
+        comment_sel_btn.setObjectName("TopTogglePill")
+        comment_sel_btn.setCursor(Qt.PointingHandCursor)
+        comment_sel_btn.setToolTip("对当前选中的文字、所在行或便签添加批注 / 进展更新")
+        comment_sel_btn.clicked.connect(self._comment_in_focused_editor)
+        footer.addWidget(comment_sel_btn)
+
         self.previous_button = QPushButton("‹ 上一页")
         self.previous_button.setCursor(Qt.PointingHandCursor)
         self.previous_button.setToolTip("往前翻一组左右页（Ctrl+PgUp）")
@@ -418,6 +440,7 @@ class NoteBook(QWidget):
 
         self.search.textChanged.connect(self._search_notes)
         self.notes.todos_changed.connect(self._update_drawer_badges)
+        self.notes.comments_changed.connect(self._update_drawer_badges)
         self.notes.theme_changed.connect(self.apply_theme)
 
         QShortcut(QKeySequence.Find, self, activated=self.search.setFocus)
@@ -550,6 +573,8 @@ class NoteBook(QWidget):
     def _refresh_active_drawer(self) -> None:
         if self.active_drawer == "todos":
             self.todo_drawer.refresh()
+        elif self.active_drawer == "activity":
+            self.activity_drawer.refresh()
         elif self.active_drawer == "archive":
             self.archive_drawer.refresh()
         elif self.active_drawer == "trash":
@@ -562,9 +587,11 @@ class NoteBook(QWidget):
 
     def _update_drawer_badges(self) -> None:
         pending_todos = sum(1 for item in self.notes.collect_all_todos() if not item.done)
+        comment_cnt = len(self.notes.comments.all_recent_items())
         archived_cnt = sum(1 for w in self.notes.windows if w.archived and not w.trashed)
         trashed_cnt = sum(1 for w in self.notes.windows if w.trashed)
         self.drawer_buttons["todos"].setText(f"☑ 待办 {pending_todos}" if pending_todos else "☑ 待办")
+        self.drawer_buttons["activity"].setText(f"💬 动态 {comment_cnt}" if comment_cnt else "💬 动态")
         self.drawer_buttons["archive"].setText(f"归档盒 {archived_cnt}" if archived_cnt else "归档盒")
         self.drawer_buttons["trash"].setText(f"纸篓 {trashed_cnt}" if trashed_cnt else "纸篓")
 
@@ -619,6 +646,29 @@ class NoteBook(QWidget):
                 sheet.writing.toggle_current_line_todo()
                 return
         self.active_sheet.writing.toggle_current_line_todo()
+
+    def _comment_in_focused_editor(self) -> None:
+        focus = QApplication.focusWidget()
+        for sheet in self.sheets.values():
+            for card in sheet.cards.values():
+                if focus is card.editor or card.editor.isAncestorOf(focus):
+                    card.editor.request_selection_or_line_comment()
+                    return
+        for sheet in self.sheets.values():
+            if focus is sheet.writing or sheet.writing.isAncestorOf(focus):
+                sheet.writing.request_selection_or_line_comment()
+                return
+        self.active_sheet.writing.request_selection_or_line_comment()
+
+    def _open_page_comments(self, side: str, button: QToolButton) -> None:
+        pt = button.mapToGlobal(button.rect().bottomLeft())
+        self.notes.open_diary_comment_popup(
+            self.notes.active_spread,
+            side,
+            "",
+            pt,
+            parent=self,
+        )
 
     def open_spread_overview(self) -> None:
         dialog = SpreadOverviewDialog(self.notes, self)

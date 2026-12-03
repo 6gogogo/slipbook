@@ -247,7 +247,12 @@ def completion_day_bucket(completed_at: str, *, now: datetime | None = None) -> 
     return f"{dt.strftime('%Y-%m-%d')} 完成"
 
 
-def format_daily_done_report(entries: list[TodoEntry], *, now: datetime | None = None) -> str:
+def format_daily_done_report(
+    entries: list[TodoEntry],
+    *,
+    now: datetime | None = None,
+    latest_comment_for=None,
+) -> str:
     ref = now or datetime.now()
     today_done: list[TodoEntry] = []
     for item in entries:
@@ -270,6 +275,10 @@ def format_daily_done_report(entries: list[TodoEntry], *, now: datetime | None =
             lines.append(f"{TODO_DONE} {item.content}（{c_dt.strftime('%H:%M')} 加入 → {d_dt.strftime('%H:%M')} 完成，耗时 {dur}）")
         else:
             lines.append(f"{TODO_DONE} {item.content}")
+        if callable(latest_comment_for):
+            note_txt = latest_comment_for(item.ledger_key)
+            if note_txt:
+                lines.append(f"  ↳ 进展备注：{note_txt}")
     return "\n".join(lines)
 
 

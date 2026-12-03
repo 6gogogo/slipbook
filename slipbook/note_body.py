@@ -21,8 +21,9 @@ from PySide6.QtGui import (
     QTextImageFormat,
     QTextLength,
 )
-from PySide6.QtWidgets import QDialog, QTextEdit, QVBoxLayout
+from PySide6.QtWidgets import QDialog, QMenu, QTextEdit, QToolTip, QVBoxLayout
 
+from .comments import CommentStore, CommentThread
 from .note_media import IMAGE_FILES, VIDEO_FILES, NoteMedia
 from .todos import (
     OBJECT_CHAR,
@@ -154,6 +155,7 @@ def document_content(document: QTextDocument) -> tuple[str, InlineItems]:
 
 class NoteBody(QTextEdit):
     paste_error = Signal(str)
+    comment_requested = Signal(str, QPoint, str)
 
     def __init__(self, files: InlineFiles) -> None:
         super().__init__()
@@ -162,9 +164,19 @@ class NoteBody(QTextEdit):
         self._content: tuple[str, InlineItems] | None = None
         self._normalizing = False
         self._flash_selection: list[QTextEdit.ExtraSelection] = []
+        self._comment_store: CommentStore | None = None
+        self._comment_target_id: str = ""
         self.setAcceptRichText(False)
         self.viewport().setMouseTracking(True)
         self.textChanged.connect(self._body_changed)
+
+    def bind_comments(self, store: CommentStore, note_id: str) -> None:
+        self._comment_store = store
+        self._comment_target_id = note_id
+        self._refresh_decorations()
+
+    def refresh_comment_highlights(self) -> None:
+        self._refresh_decorations()
 
     def content(self) -> tuple[str, InlineItems]:
         if self._content is None:
@@ -253,8 +265,36 @@ class NoteBody(QTextEdit):
         finally:
             self._normalizing = False
 
+    def _quote_spans(self) -> list[tuple[int, int, CommentThread]]:
+        if self._comment_store is None or not self._comment_target_id:
+            return []
+        return self._comment_store.quote_spans_in_text(
+            self.toPlainText(),
+            target_kind="note_quote",
+            target_id=self._comment_target_id,
+        )
+
+    def _quote_thread_at_pos(self, doc_pos: int) -> CommentThread | None:
+        for start, end, th in self._quote_spans():
+            if start <= doc_pos <= end:
+                return th
+        return None
+
     def _refresh_decorations(self) -> None:
         selections: list[QTextEdit.ExtraSelection] = list(self._flash_selection)
+        for start, end, _ in self._quote_spans():
+            q_sel = QTextEdit.ExtraSelection()
+            q_cur = QTextCursor(self.document())
+            q_cur.setPosition(start)
+            q_cur.setPosition(end, QTextCursor.KeepAnchor)
+            q_fmt = QTextCharFormat()
+            q_fmt.setBackground(QColor(245, 158, 11, 52))
+            q_fmt.setFontUnderline(True)
+            q_fmt.setUnderlineColor(QColor("#D97706"))
+            q_sel.cursor = q_cur
+            q_sel.format = q_fmt
+            selections.append(q_sel)
+
         block = self.document().firstBlock()
         while block.isValid():
             text = block.text()
@@ -266,7 +306,7 @@ class NoteBody(QTextEdit):
                 box_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col)
                 box_cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
                 box_fmt = QTextCharFormat()
-                box_fmt.setForeground(QColor("#4f7548" if is_done else "#966927"))
+                box_fmt.setForeground(QColor("#10B981" if is_done else "#2563EB"))
                 box_sel.cursor = box_cursor
                 box_sel.format = box_fmt
                 selections.append(box_sel)
@@ -277,7 +317,7 @@ class NoteBody(QTextEdit):
                     rest_cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, col + 1)
                     rest_cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
                     rest_fmt = QTextCharFormat()
-                    rest_fmt.setForeground(QColor("#827864"))
+                    rest_fmt.setForeground(QColor("#64748B"))
                     rest_fmt.setFontStrikeOut(True)
                     rest_sel.cursor = rest_cursor
                     rest_sel.format = rest_fmt
@@ -406,25 +446,100 @@ class NoteBody(QTextEdit):
                     return
         super().keyPressEvent(event)
 
+    def request_selection_or_line_comment(self) -> None:
+        cursor = self.textCursor()
+        selected = cursor.selectedText().replace("\u2029", "\n").replace(OBJECT_CHAR, "").strip()
+        anchor_rect = self.cursorRect(cursor)
+        global_pt = self.viewport().mapToGlobal(anchor_rect.bottomLeft())
+        if selected:
+            self.comment_requested.emit(selected, global_pt, "")
+            return
+        existing = self._quote_thread_at_pos(cursor.position())
+        if existing is not None:
+            self.comment_requested.emit(existing.quote, global_pt, existing.thread_id)
+            return
+        line = cursor.block().text().replace(OBJECT_CHAR, "").lstrip("☐☑ ").strip()
+        self.comment_requested.emit(line, global_pt, "")
+
+    def contextMenuEvent(self, event) -> None:  # type: ignore[override]
+        menu: QMenu = self.createStandardContextMenu()
+        first_act = menu.actions()[0] if menu.actions() else None
+        probe = self.cursorForPosition(event.pos())
+        hit_thread = self._quote_thread_at_pos(probe.position())
+        selected = self.textCursor().selectedText().replace("\u2029", "\n").replace(OBJECT_CHAR, "").strip()
+        global_pt = event.globalPos()
+
+        custom_actions = []
+        if hit_thread is not None:
+            act_open = menu.addAction(f"💬 查看 / 追加批注（{len(hit_thread.items)} 条）…")
+            act_open.triggered.connect(
+                lambda _=False, th=hit_thread, pt=global_pt: self.comment_requested.emit(th.quote, pt, th.thread_id)
+            )
+            custom_actions.append(act_open)
+        if selected:
+            short = selected[:16] + ("…" if len(selected) > 16 else "")
+            act_sel = menu.addAction(f"💬 批注选中内容「{short}」…")
+            act_sel.triggered.connect(
+                lambda _=False, q=selected, pt=global_pt: self.comment_requested.emit(q, pt, "")
+            )
+            custom_actions.append(act_sel)
+        else:
+            act_note = menu.addAction("💬 添加便签更新 / 评论…")
+            act_note.triggered.connect(lambda _=False, pt=global_pt: self.comment_requested.emit("", pt, ""))
+            custom_actions.append(act_note)
+
+        if first_act is not None and custom_actions:
+            for act in custom_actions:
+                menu.removeAction(act)
+                menu.insertAction(first_act, act)
+            menu.insertSeparator(first_act)
+        menu.exec(global_pt)
+        menu.deleteLater()
+
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
         if not (event.buttons() & Qt.LeftButton):
-            hit = self._todo_hit_at(event.position().toPoint())
-            self.viewport().setCursor(Qt.PointingHandCursor if hit else Qt.IBeamCursor)
+            pt = event.position().toPoint()
+            hit = self._todo_hit_at(pt)
+            probe = self.cursorForPosition(pt)
+            q_thread = self._quote_thread_at_pos(probe.position())
+            if hit:
+                self.viewport().setCursor(Qt.PointingHandCursor)
+            elif q_thread and (event.modifiers() & Qt.ControlModifier):
+                self.viewport().setCursor(Qt.PointingHandCursor)
+            else:
+                self.viewport().setCursor(Qt.IBeamCursor)
+            if q_thread and q_thread.latest_item:
+                latest = q_thread.latest_item.text
+                tip = f"💬 批注（共 {len(q_thread.items)} 条）：{latest}\n（右键或 Ctrl+单击 打开）"
+                QToolTip.showText(self.viewport().mapToGlobal(pt), tip, self.viewport())
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
-        if event.button() == Qt.LeftButton and not self.isReadOnly():
-            hit = self._todo_hit_at(event.position().toPoint())
-            if hit is not None:
-                doc_pos, is_done = hit
-                edit = QTextCursor(self.document())
-                edit.beginEditBlock()
-                edit.setPosition(doc_pos)
-                edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
-                edit.insertText(TODO_OPEN if is_done else TODO_DONE, QTextCharFormat())
-                edit.endEditBlock()
-                event.accept()
-                return
+        if event.button() == Qt.LeftButton:
+            pt = event.position().toPoint()
+            if event.modifiers() & Qt.ControlModifier:
+                probe = self.cursorForPosition(pt)
+                q_thread = self._quote_thread_at_pos(probe.position())
+                if q_thread is not None:
+                    self.comment_requested.emit(
+                        q_thread.quote,
+                        self.viewport().mapToGlobal(pt),
+                        q_thread.thread_id,
+                    )
+                    event.accept()
+                    return
+            if not self.isReadOnly():
+                hit = self._todo_hit_at(pt)
+                if hit is not None:
+                    doc_pos, is_done = hit
+                    edit = QTextCursor(self.document())
+                    edit.beginEditBlock()
+                    edit.setPosition(doc_pos)
+                    edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+                    edit.insertText(TODO_OPEN if is_done else TODO_DONE, QTextCharFormat())
+                    edit.endEditBlock()
+                    event.accept()
+                    return
         super().mousePressEvent(event)
 
     def _update_movies(self) -> None:

@@ -124,6 +124,15 @@ class PaperNote(QFrame):
         self.todo_badge.hide()
         header.addWidget(self.todo_badge)
 
+        self.comment_button = QToolButton()
+        self.comment_button.setObjectName("PaperCommentBtn")
+        self.comment_button.setText("💬")
+        self.comment_button.setCursor(Qt.PointingHandCursor)
+        self.comment_button.setFixedHeight(21)
+        self.comment_button.setToolTip("查看或追加便签更新 / 评论")
+        self.comment_button.clicked.connect(self._open_note_comments)
+        header.addWidget(self.comment_button)
+
         self.todo_button = QToolButton()
         self.todo_button.setObjectName("PaperChromeBtn")
         self.todo_button.setText("☑")
@@ -150,6 +159,8 @@ class PaperNote(QFrame):
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.editor.setMinimumHeight(24)
         self.editor.set_content(*note.editor.content())
+        self.editor.bind_comments(note.notes.comments, note.note_id)
+        self.editor.comment_requested.connect(self._on_quote_comment_requested)
         self.editor.paste_error.connect(sheet.book.save_error.setText)
         self.editor.textChanged.connect(self._write_body)
         note.editor.textChanged.connect(self._sync_body)
@@ -184,6 +195,7 @@ class PaperNote(QFrame):
         self.note.color_changed.connect(self.refresh)
         self.note.marked_changed.connect(lambda _: self._on_marked_changed())
         self.note.polaroid_changed.connect(lambda _: self.refresh())
+        self.note.notes.comments_changed.connect(self._on_comments_updated)
         self._sync_polaroid_and_media()
         self._on_marked_changed()
 
@@ -245,6 +257,24 @@ class PaperNote(QFrame):
         if not self.editor.isReadOnly():
             self.editor.toggle_current_line_todo()
 
+    def _open_note_comments(self) -> None:
+        pt = self.comment_button.mapToGlobal(self.comment_button.rect().bottomLeft())
+        self.note.notes.open_note_comment_popup(self.note, pt, parent=self)
+
+    def _on_quote_comment_requested(self, quote: str, global_pt: QPoint, thread_id: str) -> None:
+        self.note.notes.open_note_comment_popup(
+            self.note,
+            global_pt,
+            quote=quote,
+            thread_id=thread_id,
+            parent=self,
+        )
+
+    def _on_comments_updated(self) -> None:
+        self.editor.refresh_comment_highlights()
+        self._update_badges()
+        self._apply_style()
+
     def flash(self) -> None:
         self._flashing = True
         self.raise_()
@@ -273,6 +303,15 @@ class PaperNote(QFrame):
         on_desktop = self._is_torn_to_desktop()
         self.recall_badge.setVisible(on_desktop)
         self.desktop_badge.setVisible(on_desktop and self._hovered)
+        c_cnt = self.note.notes.comments.note_comment_count(self.note.note_id)
+        self.comment_button.setText(f"💬 {c_cnt}" if c_cnt > 0 else "💬")
+        self.comment_button.setProperty("hasComments", c_cnt > 0)
+        if c_cnt > 0:
+            threads = self.note.notes.comments.for_note_all(self.note.note_id)
+            latest = threads[-1].latest_item.text if threads and threads[-1].latest_item else ""
+            self.comment_button.setToolTip(f"共 {c_cnt} 条更新/批注 · 最新：{latest}")
+        else:
+            self.comment_button.setToolTip("添加便签更新 / 评论")
         done_count, total_count = todo_stats(self.editor.toPlainText())
         if total_count > 0 and not self.note.polaroid_mode:
             all_done = done_count == total_count
@@ -288,11 +327,13 @@ class PaperNote(QFrame):
         chrome = self._chrome_active()
         on_desktop = self._is_torn_to_desktop()
         polaroid = self.note.polaroid_mode
+        c_cnt = self.note.notes.comments.note_comment_count(self.note.note_id)
         key = (
             self.note.paper_colors,
             chrome,
             on_desktop,
             polaroid,
+            c_cnt > 0,
             self.note.completed,
             self.note.wrap_text,
             self._flashing,
@@ -336,6 +377,13 @@ class PaperNote(QFrame):
             }}
             QToolButton#PaperHandle {{ font: 14px 'Segoe UI Symbol'; }}
             QToolButton#PaperChromeBtn {{ font: 12px 'Segoe UI Symbol'; }}
+            QToolButton#PaperCommentBtn {{
+                border: 0; border-radius: 6px; padding: 0px 5px;
+                font: 600 10.5px 'Microsoft YaHei UI';
+                background: {'rgba(245, 158, 11, 34)' if c_cnt > 0 else 'transparent'};
+                color: {'#B45309' if c_cnt > 0 else chrome_fg};
+            }}
+            QToolButton#PaperCommentBtn:hover {{ background: {header}; color: #0F172A; }}
             QToolButton#PaperResize {{
                 border: 0; background: transparent; font: 10px 'Segoe UI Symbol'; color: {grip_fg};
             }}
@@ -483,6 +531,7 @@ class PaperNote(QFrame):
 
             if not note.polaroid_mode:
                 menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
+            menu.addAction("💬 更新与评论记录…", self._open_note_comments)
 
             wrap_action = menu.addAction("正文绕开此便签")
             wrap_action.setCheckable(True)
@@ -682,6 +731,9 @@ class NoteSheet(QScrollArea):
         self.writing = PageWriting(book.notes.page_text[side], label, self.canvas)
         self.writing.set_paper_style(book.notes.active_spread_meta.paper_style)
         self.writing.apply_theme(book.notes.theme)
+        self.writing.bind_comments(book.notes.comments, f"diary:{book.notes.active_spread}:{side}")
+        self.writing.comment_requested.connect(self._on_diary_comment_requested)
+        book.notes.comments_changed.connect(self.writing.viewport().update)
         first_document = self.writing.document()
         first_document.setParent(self)
         self.documents = {book.notes.active_spread: first_document}
@@ -840,6 +892,16 @@ class NoteSheet(QScrollArea):
     def _save_writing(self) -> None:
         self.book.notes.set_page_text(self.side, self.writing.toPlainText())
 
+    def _on_diary_comment_requested(self, quote: str, global_pt: QPoint, thread_id: str) -> None:
+        self.book.notes.open_diary_comment_popup(
+            self.book.notes.active_spread,
+            self.side,
+            quote,
+            global_pt,
+            thread_id=thread_id,
+            parent=self,
+        )
+
     def show_spread(self, index: int) -> None:
         document = self.documents.get(index)
         if document is None:
@@ -852,6 +914,7 @@ class NoteSheet(QScrollArea):
             if document.toPlainText() != expected:
                 document.setPlainText(expected)
         self.writing.set_paper_style(self.book.notes.spread_meta(index).paper_style)
+        self.writing.bind_comments(self.book.notes.comments, f"diary:{index}:{self.side}")
         self.writing.show_document(document)
 
     def sync_external_text(self, index: int, text: str) -> None:

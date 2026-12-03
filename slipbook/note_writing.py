@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import ceil
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QFontMetricsF,
     QInputMethodEvent,
     QPainter,
@@ -17,8 +18,9 @@ from PySide6.QtGui import (
     QTextLine,
     QTextOption,
 )
-from PySide6.QtWidgets import QApplication, QFrame, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QFrame, QMenu, QPlainTextEdit, QToolTip
 
+from .comments import CommentStore, CommentThread
 from .todos import TODO_DONE, TODO_OPEN, line_todo_box_column, normalize_shorthand_line
 
 TEXT_MARGIN = 12
@@ -89,6 +91,7 @@ class PageWriting(QPlainTextEdit):
     caret_moved = Signal(QRect)
     selection_dragged = Signal(QPoint)
     focused = Signal()
+    comment_requested = Signal(str, QPoint, str)
 
     def __init__(self, text: str, label: str, parent=None) -> None:
         super().__init__(text, parent)
@@ -114,6 +117,9 @@ class PageWriting(QPlainTextEdit):
         self._accent_color = QColor("#2563EB")
         self._snap_x: list[int] = []
         self._snap_y: list[int] = []
+        self._comment_store: CommentStore | None = None
+        self._comment_target_id: str = ""
+        self._quote_badges: list[tuple[QRectF, CommentThread]] = []
         self.paragraphs: list[Paragraph] = []
         self.parts: list[RowPart] = []
         self.height_needed = 0
@@ -145,6 +151,47 @@ class PageWriting(QPlainTextEdit):
             self._snap_x = xs
             self._snap_y = ys
             self.viewport().update()
+
+    def bind_comments(self, store: CommentStore, target_id: str) -> None:
+        self._comment_store = store
+        self._comment_target_id = target_id
+        self.viewport().update()
+
+    def _quote_spans(self) -> list[tuple[int, int, CommentThread]]:
+        if self._comment_store is None or not self._comment_target_id:
+            return []
+        return self._comment_store.quote_spans_in_text(
+            self.toPlainText(),
+            target_kind="diary_quote",
+            target_id=self._comment_target_id,
+        )
+
+    def _quote_thread_at_doc_pos(self, doc_pos: int) -> CommentThread | None:
+        for start, end, th in self._quote_spans():
+            if start <= doc_pos <= end:
+                return th
+        return None
+
+    def _badge_thread_at_point(self, pt: QPoint) -> CommentThread | None:
+        ptf = QPointF(pt)
+        for rect, th in self._quote_badges:
+            if rect.adjusted(-3, -3, 3, 3).contains(ptf):
+                return th
+        return None
+
+    def request_selection_or_line_comment(self) -> None:
+        cursor = self.textCursor()
+        selected = cursor.selectedText().replace("\u2029", "\n").strip()
+        global_pt = self.viewport().mapToGlobal(self.cursorRect().bottomLeft())
+        if selected:
+            self.comment_requested.emit(selected, global_pt, "")
+            return
+        existing = self._quote_thread_at_doc_pos(cursor.position())
+        if existing is not None:
+            self.comment_requested.emit(existing.quote, global_pt, existing.thread_id)
+            return
+        line = cursor.block().text().lstrip("☐☑ ").strip()
+        self.comment_requested.emit(line, global_pt, "")
 
     def apply_theme(self, theme) -> None:
         self._ink_color = QColor(theme.ink)
@@ -382,6 +429,9 @@ class PageWriting(QPlainTextEdit):
         cursor = self.textCursor()
         selection = (cursor.selectionStart(), cursor.selectionEnd())
         visible = event.rect()
+        quote_spans = self._quote_spans()
+        self._quote_badges = []
+
         with QPainter(self.viewport()) as painter:
             painter.setRenderHint(QPainter.Antialiasing)
             self._paint_paper_background(painter, visible)
@@ -396,6 +446,27 @@ class PageWriting(QPlainTextEdit):
                     painter.fillRect(bounds.adjusted(-3, -1, 3, 2), flash_c)
                 formats = []
                 block_text = para.layout.text()
+
+                # Inline quote comment highlights + end-of-quote clickable 💬 badge
+                for q_start, q_end, q_thread in quote_spans:
+                    ov_start = max(para.start, q_start)
+                    ov_end = min(para.end, q_end)
+                    if ov_end > ov_start:
+                        vis_qs = para.visual_position(ov_start)
+                        vis_qe = para.visual_position(ov_end)
+                        q_fmt = QTextCharFormat()
+                        q_fmt.setBackground(QColor(245, 158, 11, 52))
+                        q_fmt.setFontUnderline(True)
+                        q_fmt.setUnderlineColor(QColor("#D97706"))
+                        formats.append(self._format_range(vis_qs, vis_qe - vis_qs, q_fmt))
+                        if q_end <= para.end:
+                            end_line = para.layout.lineForTextPosition(max(0, vis_qe - 1))
+                            if end_line.isValid():
+                                bx = min(float(self.viewport().width() - 34), end_line.cursorToX(vis_qe)[0] + 3)
+                                by = end_line.y() + max(0.0, (end_line.height() - 16.0) / 2.0)
+                                badge_rect = QRectF(bx, by, 30.0, 16.0)
+                                self._quote_badges.append((badge_rect, q_thread))
+
                 todo_info = line_todo_box_column(block_text)
                 if todo_info is not None:
                     col, is_done = todo_info
@@ -421,6 +492,19 @@ class PageWriting(QPlainTextEdit):
                     style.setFontUnderline(True)
                     formats.append(self._format_range(para.preedit_at, para.preedit_length, style))
                 para.layout.draw(painter, QPointF(), formats)
+
+            # Draw inline clickable 💬N badges next to annotated sentences
+            if self._quote_badges:
+                badge_font = QFont("Microsoft YaHei UI", 8)
+                badge_font.setBold(True)
+                painter.setFont(badge_font)
+                for b_rect, q_th in self._quote_badges:
+                    painter.setPen(QPen(QColor(217, 119, 6, 165), 1))
+                    painter.setBrush(QColor(254, 243, 199, 235))
+                    painter.drawRoundedRect(b_rect, 7, 7)
+                    painter.setPen(QColor("#B45309"))
+                    painter.drawText(b_rect.toRect(), Qt.AlignCenter, f"💬{len(q_th.items)}")
+
             if self.hasFocus() and self.caret_visible:
                 caret = self.cursorRect()
                 painter.fillRect(caret, self._accent_color)
@@ -431,7 +515,7 @@ class PageWriting(QPlainTextEdit):
                 painter.setFont(self.font())
                 painter.setPen(self._subtle_ink)
                 hint = painter.fontMetrics().elidedText(
-                    "点击书页直接写日记（输入 [] 空格建待办，拖入图片可贴成拍立得）…",
+                    "点击书页直接写日记（输入 [] 空格建待办，选中文字右键可加批注）…",
                     Qt.ElideRight,
                     round(line.width()),
                 )
@@ -527,24 +611,92 @@ class PageWriting(QPlainTextEdit):
         if old_position == position:
             self._cursor_changed()
 
+    def contextMenuEvent(self, event) -> None:  # type: ignore[override]
+        menu: QMenu = self.createStandardContextMenu()
+        first_act = menu.actions()[0] if menu.actions() else None
+        pt = event.pos()
+        global_pt = event.globalPos()
+        part = self._part_at(pt)
+        doc_pos = part.position_at(float(pt.x())) if part else 0
+        hit_thread = self._badge_thread_at_point(pt) or self._quote_thread_at_doc_pos(doc_pos)
+        selected = self.textCursor().selectedText().replace("\u2029", "\n").strip()
+
+        custom_actions = []
+        if hit_thread is not None:
+            act_open = menu.addAction(f"💬 查看 / 追加批注（{len(hit_thread.items)} 条）…")
+            act_open.triggered.connect(
+                lambda _=False, th=hit_thread, gp=global_pt: self.comment_requested.emit(th.quote, gp, th.thread_id)
+            )
+            custom_actions.append(act_open)
+        if selected:
+            short = selected[:16] + ("…" if len(selected) > 16 else "")
+            act_sel = menu.addAction(f"💬 批注选中正文「{short}」…")
+            act_sel.triggered.connect(
+                lambda _=False, q=selected, gp=global_pt: self.comment_requested.emit(q, gp, "")
+            )
+            custom_actions.append(act_sel)
+        else:
+            line_txt = self.textCursor().block().text().lstrip("☐☑ ").strip()
+            if line_txt:
+                short_ln = line_txt[:16] + ("…" if len(line_txt) > 16 else "")
+                act_ln = menu.addAction(f"💬 批注当前行「{short_ln}」…")
+                act_ln.triggered.connect(
+                    lambda _=False, q=line_txt, gp=global_pt: self.comment_requested.emit(q, gp, "")
+                )
+                custom_actions.append(act_ln)
+            act_page = menu.addAction("💬 添加本页批注 / 更新…")
+            act_page.triggered.connect(lambda _=False, gp=global_pt: self.comment_requested.emit("", gp, ""))
+            custom_actions.append(act_page)
+
+        if first_act is not None and custom_actions:
+            for act in custom_actions:
+                menu.removeAction(act)
+                menu.insertAction(first_act, act)
+            menu.insertSeparator(first_act)
+        menu.exec(global_pt)
+        menu.deleteLater()
+
     def mousePressEvent(self, event) -> None:  # type: ignore[override]
         if event.button() not in (Qt.LeftButton, Qt.RightButton):
             super().mousePressEvent(event)
             return
-        if event.button() == Qt.LeftButton and not self.isReadOnly():
-            hit = self._todo_hit_at(event.position().toPoint())
-            if hit is not None:
-                doc_pos, is_done = hit
-                edit = QTextCursor(self.document())
-                edit.beginEditBlock()
-                edit.setPosition(doc_pos)
-                edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
-                edit.insertText(TODO_OPEN if is_done else TODO_DONE)
-                edit.endEditBlock()
+        pt = event.position().toPoint()
+        if event.button() == Qt.LeftButton:
+            badge_th = self._badge_thread_at_point(pt)
+            if badge_th is not None:
+                self.comment_requested.emit(
+                    badge_th.quote,
+                    self.viewport().mapToGlobal(pt),
+                    badge_th.thread_id,
+                )
                 event.accept()
                 return
+            if event.modifiers() & Qt.ControlModifier:
+                part_probe = self._part_at(pt)
+                if part_probe is not None:
+                    q_th = self._quote_thread_at_doc_pos(part_probe.position_at(event.position().x()))
+                    if q_th is not None:
+                        self.comment_requested.emit(
+                            q_th.quote,
+                            self.viewport().mapToGlobal(pt),
+                            q_th.thread_id,
+                        )
+                        event.accept()
+                        return
+            if not self.isReadOnly():
+                hit = self._todo_hit_at(pt)
+                if hit is not None:
+                    doc_pos, is_done = hit
+                    edit = QTextCursor(self.document())
+                    edit.beginEditBlock()
+                    edit.setPosition(doc_pos)
+                    edit.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 1)
+                    edit.insertText(TODO_OPEN if is_done else TODO_DONE)
+                    edit.endEditBlock()
+                    event.accept()
+                    return
         self.setFocus()
-        part = self._part_at(event.position().toPoint())
+        part = self._part_at(pt)
         position = part.position_at(event.position().x()) if part else 0
         cursor = self.textCursor()
         self.mouse_selecting = event.button() == Qt.LeftButton
@@ -565,7 +717,20 @@ class PageWriting(QPlainTextEdit):
             return
         if not (event.buttons() & Qt.LeftButton):
             hit = self._todo_hit_at(pt)
-            self.viewport().setCursor(Qt.PointingHandCursor if hit else Qt.IBeamCursor)
+            badge_th = self._badge_thread_at_point(pt)
+            part_probe = self._part_at(pt)
+            q_th = badge_th or (
+                self._quote_thread_at_doc_pos(part_probe.position_at(event.position().x()))
+                if part_probe
+                else None
+            )
+            if hit or badge_th or (q_th and (event.modifiers() & Qt.ControlModifier)):
+                self.viewport().setCursor(Qt.PointingHandCursor)
+            else:
+                self.viewport().setCursor(Qt.IBeamCursor)
+            if q_th and q_th.latest_item:
+                tip = f"💬 批注（共 {len(q_th.items)} 条）：{q_th.latest_item.text}\n（点击 💬 角标或右键打开）"
+                QToolTip.showText(self.viewport().mapToGlobal(pt), tip, self.viewport())
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]

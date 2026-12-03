@@ -41,6 +41,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .comment_ui import CommentPopup
+from .comments import CommentItem, CommentStore, CommentThread, TargetKind
 from .models import SpreadMeta, coerce_tuple, filter_dataclass_kwargs, now_iso, today_stamp
 from .note_body import InlineFiles, InlineItems, NoteBody, OBJECT_CHAR
 from .note_book import NoteBook
@@ -284,6 +286,7 @@ class StickyNoteWindow(QWidget):
         bar.addWidget(title, 1)
 
         self._add_button(bar, "☑", "设为待办 / 取消待办", self._toggle_todo_line)
+        self.comment_button = self._add_button(bar, "💬", "便签更新与批注记录", self._open_note_comments)
         self.roll_button = self._add_button(bar, "▴", "卷起成标题条 / 展开", self.toggle_rolled_up)
         self._add_button(bar, "＋", "新建便签（Ctrl+N）", self.notes.new_note)
         self.pin_button = self._add_button(bar, "\ue718", "置顶", self._toggle_pin)
@@ -296,8 +299,10 @@ class StickyNoteWindow(QWidget):
 
         self.editor = NoteBody(notes.inline_files)
         self.editor.setFont(QFont("Microsoft YaHei UI", 11))
-        self.editor.setPlaceholderText("写点什么…（输入 [] 空格建待办）")
+        self.editor.setPlaceholderText("写点什么…（输入 [] 空格建待办，右键文字可加批注）")
         self.editor.set_content(state.text, state.inline_media)
+        self.editor.bind_comments(notes.comments, self.note_id)
+        self.editor.comment_requested.connect(self._on_quote_comment_requested)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.editor.setMinimumHeight(28)
         self.editor.setViewportMargins(10, 7, 8, 0)
@@ -325,6 +330,11 @@ class StickyNoteWindow(QWidget):
         self.todo_progress.hide()
         footer.addWidget(self.todo_progress)
 
+        self.comment_badge = QLabel()
+        self.comment_badge.setObjectName("NoteCommentBadge")
+        self.comment_badge.hide()
+        footer.addWidget(self.comment_badge)
+
         self.reminder_badge = QLabel()
         self.reminder_badge.setObjectName("NoteReminderBadge")
         self.reminder_badge.hide()
@@ -347,8 +357,10 @@ class StickyNoteWindow(QWidget):
         self._apply_theme()
         self._update_completion()
         self._update_todo_progress()
+        self._update_comment_badge()
         self._update_reminder_badge()
         self._update_title()
+        self.notes.comments_changed.connect(self._on_comments_updated)
         header.installEventFilter(self)
         grip.installEventFilter(self)
         QShortcut(QKeySequence.New, self, activated=self.notes.new_note)
@@ -380,6 +392,25 @@ class StickyNoteWindow(QWidget):
     def _toggle_todo_line(self) -> None:
         if not self.rolled_up and not self.polaroid_mode:
             self.editor.toggle_current_line_todo()
+
+    def _open_note_comments(self) -> None:
+        pt = self.comment_button.mapToGlobal(self.comment_button.rect().bottomLeft())
+        self.notes.open_note_comment_popup(self, pt, parent=self)
+
+    def _on_quote_comment_requested(self, quote: str, global_pt: QPoint, thread_id: str) -> None:
+        self.notes.open_note_comment_popup(self, global_pt, quote=quote, thread_id=thread_id, parent=self)
+
+    def _on_comments_updated(self) -> None:
+        self.editor.refresh_comment_highlights()
+        self._update_comment_badge()
+
+    def _update_comment_badge(self) -> None:
+        cnt = self.notes.comments.note_comment_count(self.note_id)
+        if cnt > 0:
+            self.comment_badge.setText(f"💬 {cnt} 条更新")
+            self.comment_badge.show()
+        else:
+            self.comment_badge.hide()
 
     def _on_editor_changed(self) -> None:
         self.updated_at = now_iso()
@@ -610,6 +641,10 @@ class StickyNoteWindow(QWidget):
                 color: #1D4ED8; font: 600 10.5px 'Microsoft YaHei UI';
                 background: rgba(37, 99, 235, 18); border-radius: 5px; padding: 1px 6px;
             }}
+            QLabel#NoteCommentBadge {{
+                color: #B45309; font: 600 10.5px 'Microsoft YaHei UI';
+                background: rgba(245, 158, 11, 24); border-radius: 5px; padding: 1px 6px;
+            }}
             QLabel#SaveStatus {{ color: #E11D48; font-size: 11px; }}
         """)
 
@@ -701,6 +736,7 @@ class StickyNoteWindow(QWidget):
         menu = QMenu(self)
         menu.addAction("打开便签簿", self.notes.open_book)
         menu.addAction("打开待办清单", self.notes.open_todo_window)
+        menu.addAction("💬 更新与评论记录…", self._open_note_comments)
         menu.addAction("编辑标题", self.edit_title)
         if not self.polaroid_mode:
             menu.addAction("插入 / 切换待办行", self._toggle_todo_line)
@@ -876,6 +912,7 @@ class StickyNoteWindow(QWidget):
 
 class StickyNotes(QObject):
     todos_changed = Signal()
+    comments_changed = Signal()
     theme_changed = Signal(object)
 
     def __init__(self, app: QApplication, path: Path) -> None:
@@ -892,6 +929,7 @@ class StickyNotes(QObject):
         self.spreads = [{"left": "", "right": ""}]
         self.spread_metas: list[SpreadMeta] = [SpreadMeta()]
         self.todo_ledger = TodoLedger()
+        self.comments = CommentStore()
         self.theme_key = DEFAULT_THEME_KEY
         self.active_spread = 0
         self.show_completed_on_page = True
@@ -937,6 +975,7 @@ class StickyNotes(QObject):
                 for i in range(len(self.spreads))
             ]
             self.todo_ledger = TodoLedger(saved.get("todo_ledger"))
+            self.comments = CommentStore(saved.get("comment_threads"))
             if isinstance(saved.get("theme_key"), str) and saved["theme_key"] in THEMES:
                 self.theme_key = saved["theme_key"]
             active = saved.get("active_spread", 0)
@@ -1053,6 +1092,7 @@ class StickyNotes(QObject):
             return False
         self.spreads.pop(index)
         self.spread_metas.pop(index)
+        self.comments.remap_spread_deleted(index)
         for w in self.windows:
             if w.book_spread > index:
                 w.book_spread -= 1
@@ -1163,8 +1203,184 @@ class StickyNotes(QObject):
         self.save_timer.start()
         self.todo_timer.start()
 
+    # ── Comments, Progress Updates & Inline Annotations ──
+    def add_comment_message(
+        self,
+        target_kind: TargetKind,
+        target_id: str,
+        text: str,
+        *,
+        quote: str = "",
+        thread_id: str = "",
+    ) -> tuple[CommentThread, CommentItem] | None:
+        res = self.comments.add_message(target_kind, target_id, text, quote=quote, thread_id=thread_id)
+        if res is not None:
+            self.save_timer.start()
+            self.comments_changed.emit()
+        return res
+
+    def edit_comment_item(self, thread_id: str, item_id: str, new_text: str) -> bool:
+        ok = self.comments.edit_message(thread_id, item_id, new_text)
+        if ok:
+            self.save_timer.start()
+            self.comments_changed.emit()
+        return ok
+
+    def delete_comment_item(self, thread_id: str, item_id: str) -> bool:
+        ok = self.comments.delete_message(thread_id, item_id)
+        if ok:
+            self.save_timer.start()
+            self.comments_changed.emit()
+        return ok
+
+    def open_note_comment_popup(
+        self,
+        window: StickyNoteWindow,
+        global_pt: QPoint,
+        *,
+        quote: str = "",
+        thread_id: str = "",
+        parent: QWidget | None = None,
+    ) -> CommentPopup:
+        clean_q = quote.strip()
+        if clean_q or thread_id:
+            popup = CommentPopup(
+                self,
+                target_kind="note_quote",
+                target_id=window.note_id,
+                header_title=f"💬 便签批注 · {window.display_title()}",
+                quote=clean_q,
+                thread_id=thread_id,
+                parent=parent,
+            )
+        else:
+            popup = CommentPopup(
+                self,
+                target_kind="note",
+                target_id=window.note_id,
+                header_title=f"💬 更新与评论 · {window.display_title()}",
+                aggregate_note_id=window.note_id,
+                parent=parent,
+            )
+        popup.popup_at(global_pt)
+        return popup
+
+    def open_todo_comment_popup(
+        self,
+        entry: TodoEntry,
+        global_pt: QPoint,
+        *,
+        parent: QWidget | None = None,
+    ) -> CommentPopup:
+        short = entry.content if len(entry.content) <= 24 else (entry.content[:24] + "…")
+        popup = CommentPopup(
+            self,
+            target_kind="todo",
+            target_id=entry.ledger_key,
+            header_title=f"☑ 待办进展 · {short}",
+            parent=parent,
+        )
+        popup.popup_at(global_pt)
+        return popup
+
+    def open_diary_comment_popup(
+        self,
+        spread_idx: int,
+        side: str,
+        quote: str,
+        global_pt: QPoint,
+        *,
+        thread_id: str = "",
+        parent: QWidget | None = None,
+    ) -> CommentPopup:
+        page_no = spread_idx * 2 + (1 if side == "left" else 2)
+        clean_q = quote.strip()
+        kind: TargetKind = "diary_quote" if (clean_q or thread_id) else "diary_page"
+        popup = CommentPopup(
+            self,
+            target_kind=kind,
+            target_id=f"diary:{spread_idx}:{side}",
+            header_title=f"📖 第 {page_no} 页批注",
+            quote=clean_q,
+            thread_id=thread_id,
+            parent=parent,
+        )
+        popup.popup_at(global_pt)
+        return popup
+
+    def describe_comment_target(self, thread: CommentThread) -> str:
+        if thread.target_kind == "todo":
+            todos = self.collect_all_todos()
+            matched = next((t for t in todos if t.ledger_key == thread.target_id), None)
+            if matched is not None:
+                return f"☑ 待办 · {matched.content}"
+            parts = thread.target_id.split("::", 2)
+            return f"☑ 待办 · {parts[-1]}" if len(parts) == 3 else "☑ 待办进展"
+        if thread.target_kind in ("note", "note_quote"):
+            win = next((w for w in self.windows if w.note_id == thread.target_id), None)
+            title = win.display_title() if win else "便签"
+            return f"📝 便签批注 · {title}" if thread.quote else f"📝 便签更新 · {title}"
+        if thread.target_kind in ("diary_quote", "diary_page") and thread.target_id.startswith("diary:"):
+            parts = thread.target_id.split(":")
+            if len(parts) == 3:
+                try:
+                    sp = int(parts[1])
+                    page_no = sp * 2 + (1 if parts[2] == "left" else 2)
+                    return f"📖 第 {page_no} 页日记批注"
+                except ValueError:
+                    pass
+        return "💬 批注记录"
+
+    def jump_to_comment_thread(self, thread: CommentThread) -> None:
+        if thread.target_kind == "todo":
+            todos = self.collect_all_todos()
+            matched = next((t for t in todos if t.ledger_key == thread.target_id), None)
+            if matched is not None:
+                self.jump_to_todo(matched)
+                return
+        if thread.target_kind in ("note", "note_quote"):
+            win = next((w for w in self.windows if w.note_id == thread.target_id), None)
+            if win is not None:
+                self.open_book()
+                if self.book:
+                    line_idx = None
+                    if thread.quote:
+                        for idx, ln in enumerate(win.editor.toPlainText().splitlines()):
+                            if thread.quote in ln:
+                                line_idx = idx
+                                break
+                    self.book.jump_to_note(win, line_index=line_idx)
+            return
+        if thread.target_kind in ("diary_quote", "diary_page") and thread.target_id.startswith("diary:"):
+            parts = thread.target_id.split(":")
+            if len(parts) == 3:
+                try:
+                    sp = int(parts[1])
+                    side = parts[2]
+                except ValueError:
+                    return
+                if 0 <= sp < len(self.spreads):
+                    line_idx = 0
+                    if thread.quote:
+                        for idx, ln in enumerate(self.spreads[sp][side].splitlines()):
+                            if thread.quote in ln:
+                                line_idx = idx
+                                break
+                    self.open_book()
+                    if self.book:
+                        self.book.jump_to_diary(sp, side, line_idx)
+
+    def latest_todo_comment_text(self, ledger_key: str) -> str:
+        th = self.comments.for_todo(ledger_key)
+        if th is not None and th.latest_item is not None:
+            return th.latest_item.text.replace("\n", " ")
+        return ""
+
     def write_today_done_to_diary(self) -> bool:
-        report = format_daily_done_report(self.collect_all_todos())
+        report = format_daily_done_report(
+            self.collect_all_todos(),
+            latest_comment_for=self.latest_todo_comment_text,
+        )
         if not report:
             return False
         spread_idx = self.active_spread
@@ -1440,21 +1656,27 @@ class StickyNotes(QObject):
             self.windows = previous
             return
         for w in trashed:
+            self.comments.delete_threads_for_note(w.note_id)
             if self.recent is w:
                 self.recent = None
             w.hide()
             w.deleteLater()
+        self.save()
         self._refresh_book()
         self.todo_timer.start()
+        self.comments_changed.emit()
 
     def burn_note_now(self, window: StickyNoteWindow, source: QWidget) -> bool:
         if window not in self.windows:
             return False
         effect = self._disposal_effect(window, source, trash=False)
         index = self.windows.index(window)
+        prev_threads = list(self.comments.threads)
         self.windows.pop(index)
+        self.comments.delete_threads_for_note(window.note_id)
         if not self.save():
             self.windows.insert(index, window)
+            self.comments.threads = prev_threads
             window.save_status.setText("保存失败，便签尚未删除")
             self._discard_effect(effect)
             return False
@@ -1465,6 +1687,7 @@ class StickyNotes(QObject):
         self._show_book_if_no_windows()
         self._play_disposal(effect)
         self.todo_timer.start()
+        self.comments_changed.emit()
         return True
 
     def delete_note(self, window: StickyNoteWindow, source: QWidget) -> None:
@@ -1542,6 +1765,7 @@ class StickyNotes(QObject):
             "extra_spreads": self.spreads[1:],
             "spread_metas": [meta.to_dict() for meta in self.spread_metas],
             "todo_ledger": self.todo_ledger.to_dict(),
+            "comment_threads": self.comments.to_list(),
             "theme_key": self.theme_key,
             "active_spread": self.active_spread,
             "show_completed_on_page": self.show_completed_on_page,

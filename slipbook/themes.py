@@ -553,6 +553,19 @@ def build_drawer_stylesheet(t: BookTheme) -> str:
         QLabel#TodoMeta {{ color: {t.muted_ink}; font: 11px 'Microsoft YaHei UI'; }}
         QLabel#TodoTimeInfo {{ color: {t.subtle_ink}; font: 11px 'Microsoft YaHei UI'; }}
         QLabel#TodoTimeInfo[stale="true"] {{ color: #D97706; font-weight: 600; }}
+        QLabel#TodoCommentPreview {{
+            background: rgba(245, 158, 11, 22); color: {t.ink};
+            border-left: 2px solid {t.accent}; border-radius: 4px;
+            padding: 3px 7px; font: 11.5px 'Microsoft YaHei UI';
+        }}
+        QToolButton#TodoCommentBtn {{
+            border: 1px solid {t.pill_border}; background: {t.pill_bg}; border-radius: 5px;
+            padding: 2px 6px; font: 11px 'Microsoft YaHei UI'; color: {t.pill_fg};
+        }}
+        QToolButton#TodoCommentBtn[hasComments="true"] {{
+            background: rgba(245, 158, 11, 28); border-color: #D97706; color: #B45309; font-weight: 600;
+        }}
+        QToolButton#TodoCommentBtn:hover {{ background: {t.pill_hover_bg}; border-color: {t.accent}; }}
         QLabel#TodoDueBadge {{
             background: rgba(37, 99, 235, 22); color: {t.accent};
             border-radius: 5px; padding: 1px 6px; font: 600 10.5px 'Microsoft YaHei UI';
