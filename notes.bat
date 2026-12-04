@@ -1,7 +1,8 @@
 @echo off
 setlocal
 set "ROOT=%~dp0"
-set "PYW=F:\work\anaconda\envs\attyn\pythonw.exe"
+set "PYW=%ROOT%.venv\Scripts\pythonw.exe"
+if not exist "%PYW%" set "PYW=F:\work\anaconda\envs\attyn\pythonw.exe"
 set "MODE="
 if /I "%~1"=="book" set "MODE=--book"
 if /I "%~1"=="todos" set "MODE=--todos"
