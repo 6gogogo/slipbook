@@ -725,11 +725,19 @@ class StickyNoteWindow(QWidget):
         self.pin_button.setToolTip(label)
         self.pin_button.setAccessibleName(label)
 
-    def _toggle_pin(self, pinned: bool) -> None:
-        geometry = self.geometry()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, pinned)
-        self.setGeometry(geometry)
+    def set_pinned(self, pinned: bool) -> None:
+        current = bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+        if current != pinned:
+            geometry = self.geometry()
+            was_visible = self.isVisible()
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, pinned)
+            self.setGeometry(geometry)
+            if was_visible:
+                self.show()
         self._update_pin_button()
+
+    def _toggle_pin(self, pinned: bool) -> None:
+        self.set_pinned(pinned)
         self.notes.reveal(self)
 
     def _show_menu(self) -> None:
@@ -1488,7 +1496,12 @@ class StickyNotes(QObject):
     def new_note(self, *, in_book: bool = False) -> StickyNoteWindow:
         self._z_counter += 1
         window = self._create_window(
-            NoteState(visible=not in_book, book_spread=self.active_spread, z_order=self._z_counter)
+            NoteState(
+                visible=not in_book,
+                pinned=not in_book,
+                book_spread=self.active_spread,
+                z_order=self._z_counter,
+            )
         )
         if in_book:
             self.save_timer.start()

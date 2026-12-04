@@ -110,10 +110,18 @@ def test_desktop_rollup_opacity_polaroid_ghost_snap_and_export(monkeypatch, tmp_
     book.refresh()
     assert left_sheet.cards[n1].polaroid_caption.isVisible()
 
-    # Deploy marked note to desktop -> shows ghost recall badge on book page!
+    # Deploy marked note to desktop -> defaults to pinned & shows ghost recall badge on book page!
+    assert not n1.pin_button.isChecked()
     assert book.deploy_marked_to_desktop() == 1
     assert n1.isVisible()
+    assert n1.pin_button.isChecked()
     assert left_sheet.cards[n1].recall_badge.isVisible()
+
+    # Tearing out an unpinned book card via take_out also defaults to pinned!
+    assert not n2.pin_button.isChecked()
+    book.take_out(n2)
+    assert n2.isVisible() and n2.pin_button.isChecked()
+    notes.stow(n2)
 
     # Roll-up & opacity on desktop note
     n1.set_opacity_level(0.75)

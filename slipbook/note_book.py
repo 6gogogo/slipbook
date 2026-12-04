@@ -484,6 +484,7 @@ class NoteBook(QWidget):
         cnt = 0
         for w in self.notes.windows:
             if not w.trashed and not w.archived and w.book_spread == self.notes.active_spread and w.marked:
+                w.set_pinned(True)
                 self.notes.reveal(w)
                 cnt += 1
         self.refresh()
@@ -982,6 +983,7 @@ class NoteBook(QWidget):
         if window.archived and not self.notes.set_archived(window, False):
             return
         window.docked_edge = ""
+        window.set_pinned(True)
         if point is not None:
             window.move(point - QPoint(18, 16))
         self.notes.reveal(window)
